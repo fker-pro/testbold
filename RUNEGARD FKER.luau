@@ -252,6 +252,7 @@ local function clearConnections(list: { RBXScriptConnection })
 end
 
 -- Forward UI updaters needed by earlier listeners (Security Check + CharacterAdded).
+local UI: { [string]: any } = {}
 local updateStatsUI: () -> ()
 local setActionStatus: (string) -> ()
 
@@ -2292,12 +2293,12 @@ local function findNearestOreSpotFallback(myPos: Vector3, desiredZone: string?, 
 	return bestPos, bestName
 end
 
--- Forward UI updaters & state togglers
-local UI: { [string]: any } = {}
+-- Forward UI updaters & state togglers (UI table is declared above for early listeners)
 local refreshButtons: () -> ()
 local rebuildEnemyDropdown: () -> ()
 local setAutoFarm: (boolean) -> ()
 local setAutoMine: (boolean) -> ()
+local applyAutoRunQueue: () -> ()
 
 setActionStatus = function(text: string)
 	Timers.actionStatus = text
@@ -6484,9 +6485,12 @@ track(LocalPlayer.Idled:Connect(function()
 	if not antiAfkEnabled or unloaded then
 		return
 	end
+	local vu = game:GetService("VirtualUser")
+	-- Separate pcalls: capture fails on some touch clients and must not skip the click.
 	pcall(function()
-		local vu = game:GetService("VirtualUser")
 		vu:CaptureController()
+	end)
+	pcall(function()
 		vu:ClickButton2(Vector2.new())
 	end)
 end))
@@ -6497,7 +6501,7 @@ end))
 -- (config alone is not read until the script runs again), so toggling OFF truly stops it.
 -- (flag/script names inlined in applyAutoRunQueue below to save registers)
 
-local function applyAutoRunQueue()
+applyAutoRunQueue = function()
 	if unloaded then
 		return
 	end
@@ -6572,9 +6576,12 @@ end
 	pcall(queue_on_teleport, bootstrap)
 end
 
-pcall(function()
-	local promptOverlay = CoreGui:FindFirstChild("RobloxPromptGui") and CoreGui.RobloxPromptGui:FindFirstChild("promptOverlay")
-	if promptOverlay then
+do
+	local function connectPromptOverlay(promptOverlay: Instance?)
+		if not promptOverlay or Timers.promptOverlayHooked == promptOverlay then
+			return
+		end
+		Timers.promptOverlayHooked = promptOverlay
 		track(promptOverlay.ChildAdded:Connect(function(child)
 			if not autoReconnectEnabled or unloaded then
 				return
@@ -6596,7 +6603,37 @@ pcall(function()
 			end
 		end))
 	end
-end)
+	local rpg
+	pcall(function()
+		rpg = CoreGui:FindFirstChild("RobloxPromptGui")
+	end)
+	local po = rpg and rpg:FindFirstChild("promptOverlay")
+	if po then
+		connectPromptOverlay(po)
+	else
+		-- RobloxPromptGui/promptOverlay can be created after join; bind when it shows up.
+		pcall(function()
+			track(CoreGui.DescendantAdded:Connect(function(d)
+				if d.Name == "promptOverlay" and d.Parent and d.Parent.Name == "RobloxPromptGui" then
+					connectPromptOverlay(d)
+				end
+			end))
+		end)
+		task.spawn(function()
+			while not unloaded and not Timers.promptOverlayHooked do
+				task.wait(1)
+				local r, p
+				pcall(function()
+					r = CoreGui:FindFirstChild("RobloxPromptGui")
+					p = r and r:FindFirstChild("promptOverlay")
+				end)
+				if p then
+					connectPromptOverlay(p)
+				end
+			end
+		end)
+	end
+end
 
 -- Event-driven game listeners + init (scoped block: saves global registers)
 do
@@ -6653,28 +6690,42 @@ task.spawn(function()
 end)
 
 do
+	local function bindDefeatPanel(root: Instance?)
+		if not (root and root:IsA("GuiBase2d")) then
+			return
+		end
+		local dp = root.Name == "DefeatPanel" and root or root:FindFirstChild("DefeatPanel", true)
+		if dp and dp:IsA("GuiObject") and Timers.defeatPanelBound ~= dp then
+			Timers.defeatPanelBound = dp
+			track(dp:GetPropertyChangedSignal("Visible"):Connect(tryRespawnToTown))
+		end
+	end
 	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-	local dg = pg and pg:FindFirstChild("DefeatGui")
-	local dp = dg and dg:FindFirstChild("DefeatPanel")
-	if dp and dp:IsA("GuiObject") then
-		track(dp:GetPropertyChangedSignal("Visible"):Connect(tryRespawnToTown))
+	if pg then
+		bindDefeatPanel(pg:FindFirstChild("DefeatGui"))
+		-- DefeatGui spawns after join on some clients; bind its DefeatPanel when it appears.
+		track(pg.DescendantAdded:Connect(function(d)
+			if d.Name == "DefeatPanel" and d:IsA("GuiObject") then
+				bindDefeatPanel(d)
+			end
+		end))
 	end
 end
 
 -- Security Check watcher: detect the anti-bot dialog, pause, and resume after you solve it.
 -- Detection only - never reads/types/submits the code.
 local function watchSecurityGui(guiObj: Instance?)
-	if not (guiObj and guiObj:IsA("GuiObject")) then
+	if not (guiObj and guiObj:IsA("GuiBase2d")) then
 		return
 	end
-	for _, c in ipairs(securityWatchConns) do
-		if c.Connected then
-			c:Disconnect()
-		end
+	-- ScreenGui is GuiBase2d, not GuiObject: only GuiObjects carry Visible/AbsolutePosition.
+	-- Never clear securityWatchConns here; the pg.ChildAdded/ChildRemoved hooks stay live.
+	if guiObj:IsA("GuiObject") then
+		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Visible"):Connect(updateSecurityCheckState))
+		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("AbsolutePosition"):Connect(updateSecurityCheckState))
+	elseif guiObj:IsA("ScreenGui") then
+		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Enabled"):Connect(updateSecurityCheckState))
 	end
-	table.clear(securityWatchConns)
-	table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Visible"):Connect(updateSecurityCheckState))
-	table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("AbsolutePosition"):Connect(updateSecurityCheckState))
 end
 
 do
@@ -6684,7 +6735,7 @@ do
 			return
 		end
 		local function onChild(child: Instance)
-			if child:IsA("GuiObject") then
+			if child:IsA("GuiBase2d") then
 				watchSecurityGui(child)
 				updateSecurityCheckState()
 			end
@@ -7003,6 +7054,8 @@ Timers.runAntiDetect = function(AD)
 		if UI.screenGui then
 			UI.screenGui.Enabled = false
 		end
+		-- Keep knob state truthful while the UI is hidden so nothing looks armed on unlock.
+		pcall(refreshButtons)
 	end
 
 	local function panicOff()
