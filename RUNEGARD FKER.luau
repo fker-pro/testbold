@@ -1,4 +1,4 @@
--- Custom Walk/Tween Auto Farm + Auto Mine + Potions + Settings (Runegard)
+-- Custom Walk/Tween Auto Battle + Auto Mine + Potions + Settings (Runegard)
 -- Mystrix-inspired sidebar UI, event-driven caches & listeners, zero redundant loops, no premade UI library.
 
 if type(setthreadidentity) == "function" then
@@ -17,15 +17,57 @@ local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
 local ENV = (type(getgenv) == "function" and getgenv()) or _G
 
+-- Single-instance token: duplicate autorun/teleport runs on the same server
+-- supersede older runs instead of stacking dead UIs.
+local runSerial = (tonumber(ENV.__RunegardFarmSerial) or 0) + 1
+ENV.__RunegardFarmSerial = runSerial
+
 -- Unload any previous instance cleanly
 if type(ENV.__RunegardAutoFarmCleanup) == "function" then
 	pcall(ENV.__RunegardAutoFarmCleanup)
+	if ENV.__RunegardAutoFarmCleanup ~= nil then
+		ENV.__RunegardAutoFarmCleanup = nil
+	end
+end
+
+-- CoreGui survives server hops; stale FKER_UI instances from previous servers
+-- linger on top and their dead buttons swallow every click. Sweep them all.
+do
+	local parents = { CoreGui }
+	local okGh, gh = pcall(function()
+		if type(gethui) == "function" then
+			return gethui()
+		end
+		return nil
+	end)
+	if okGh and typeof(gh) == "Instance" then
+		table.insert(parents, gh)
+	end
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if pg then
+		table.insert(parents, pg)
+	end
+	for _, parent in ipairs(parents) do
+		local okKids, kids = pcall(function()
+			return parent:GetChildren()
+		end)
+		if okKids then
+			for _, child in ipairs(kids) do
+				if child.Name == "FKER_UI" then
+					pcall(function()
+						child:Destroy()
+					end)
+				end
+			end
+		end
+	end
 end
 
 -- Game references
 local GameConfig = require(ReplicatedStorage:WaitForChild("GameConfig"))
 local ItemDefs = require(ReplicatedStorage:WaitForChild("ItemDefs"))
 local ClassDefs = require(ReplicatedStorage:WaitForChild("ClassDefs"))
+local ShopBands = require(ReplicatedStorage:WaitForChild("ShopBands"))
 local LoginRewardDefs = require(ReplicatedStorage:WaitForChild("LoginRewardDefs"))
 local PlayerAnims = require(ReplicatedStorage:WaitForChild("PlayerAnims"))
 local TargetLock = require(ReplicatedStorage:WaitForChild("TargetLock"))
@@ -56,7 +98,22 @@ do
 	RM.SheathToggle = rf("SheathToggle")
 	RM.GetAchievements = rf("GetAchievements")
 	RM.AchvAction = rf("AchvAction")
+	RM.ShopBuy = rf("ShopBuy")
+	RM.ShopSell = rf("ShopSell")
 end
+local SetRunRE = RM.SetRun
+local UseItemRE = RM.UseItem
+local GetInventoryRF = RM.GetInventory
+local InventoryChangedRE = RM.InventoryChanged
+local DefeatChoiceRE = RM.DefeatChoice
+local UseSkillRF = RM.UseSkill
+local EquipBestRF = RM.EquipBest
+local CraftRF = RM.Craft
+local LoginRewardRF = RM.LoginReward
+local GetMonsterIndexRF = RM.GetMonsterIndex
+local LevelUpRE = RM.LevelUp
+local MountRE = RM.Mount
+local SheathToggleRE = RM.SheathToggle
 
 TargetLock.Start()
 
@@ -126,7 +183,6 @@ local minimized = false
 
 local autoFarm = false
 local autoMine = false
-local autoSkills = true
 local autoRespawnTown = true
 local autoSprint = true
 local farmMoveModeIndex = 1 -- 1 = Walk, 2 = Tween
@@ -141,12 +197,10 @@ local antiAfkEnabled = true
 local autoReconnectEnabled = true
 local autoRunEnabled = true
 local autoSaveEnabled = true
+local autoHopDeadBoss = false
 
 local killCount = 0
 local minedCount = 0
--- Per-mob kill tally for the Auto Farm even split: the farm always picks the
--- selected mob with the fewest kills, so 2 selections run 50/50 and 3 run 33/33/33.
-local enemyKillCount: { [string]: number } = {}
 local knownEnemyMap: { [string]: { Key: string, Name: string, Level: number, Boss: boolean, WorldZone: string, Respawn: number } } = {}
 local enemyTypes: { { Key: string, Name: string, Level: number, Boss: boolean, WorldZone: string, Respawn: number } } = {}
 local bossDeadUntil: { [string]: number } = {}
@@ -176,6 +230,8 @@ local Timers: { [string]: any } = {
 	profileSelected = "",
 	autoLoadConfig = false,
 	profiles = {},
+	-- Per-key opt-in for Auto Skills. Any combination of Z/X/C/V can be enabled.
+	skillButtons = { Z = true, X = true, C = true, V = true },
 }
 
 -- Humanized delay helper, zone->town map (scoped: register budget).
@@ -204,7 +260,30 @@ do
 end
 
 local inventoryItems: { [string]: number } = {}
+local inventoryGearCounts: { [string]: number } = {}
+-- Shop tab state. Logic helpers are assigned further down; UI callbacks in buildUI.
+local ShopSys: any = {
+	shopKey = "ItemShop",
+	buySelected = {},
+	sellSelected = {},
+	sellKeep = {},
+	buyQty = 1,
+	sellQty = 1,
+	sellFull = false,
+	travelMode = "hop",
+	cancelRequested = false,
+	cancelReason = nil,
+	runStartSkillBusy = 0,
+	lastRunOk = false,
+	lastRunFinishedAt = 0,
+	bag = { used = 0, cap = 0, updatedAt = 0, reqSeq = 0, appliedSeq = 0 },
+	busy = false,
+	status = "Select items to buy or sell.",
+	statusKind = "info",
+	log = {},
+}
 local currentTarget: Model? = nil
+local fkerMainFrame: Frame? = nil
 local targetHpConn: RBXScriptConnection? = nil
 local myHpConn: RBXScriptConnection? = nil
 local myToolConn: RBXScriptConnection? = nil
@@ -252,13 +331,12 @@ local function clearConnections(list: { RBXScriptConnection })
 end
 
 -- Forward UI updaters needed by earlier listeners (Security Check + CharacterAdded).
-local UI: { [string]: any } = {}
 local updateStatsUI: () -> ()
 local setActionStatus: (string) -> ()
 
--- Security Check (anti-bot captcha) detection + anti-detect solver pause.
--- The anti-detect layer reads the visible glyphs and answers through the real
--- dialog; automation still pauses here until the dialog closes.
+-- Security Check (anti-bot captcha) detection.
+-- This only DETECTS and pauses automation so you can solve it yourself.
+-- It never reads the code, types it, or submits it.
 local function guiText(inst: Instance): string?
 	if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
 		return inst.Text
@@ -303,13 +381,12 @@ local function updateSecurityCheckState()
 		securityCheckGui = found
 		if UI.securityBanner then
 			UI.securityBanner.Visible = true
-			UI.securityBanner.Text = "SECURITY CHECK OPEN - anti-detect solving..."
 		end
-		setActionStatus("Current Action: Security Check - auto-solving...")
+		setActionStatus("Current Action: Security Check - solve it in-game!")
 		local now = os.clock()
 		if now - securityAlertShownAt > 30 then
 			securityAlertShownAt = now
-			warn("[FKER] Security Check detected - anti-detect solving it automatically.")
+			warn("[FKER] Security Check detected - automation paused. Solve it in-game, then it resumes.")
 		end
 	elseif not nowActive and securityCheckActive then
 		securityCheckActive = false
@@ -379,7 +456,7 @@ local function saveConfig(force: boolean?)
 		mineMoveModeIndex = mineMoveModeIndex,
 		farmTweenSpeed = farmTweenSpeed,
 		mineTweenSpeed = mineTweenSpeed,
-		autoSkills = autoSkills,
+		skillButtons = Timers.skillButtons,
 		autoRespawnTown = autoRespawnTown,
 		autoSprint = autoSprint,
 		autoHpPot = autoHpPot,
@@ -390,6 +467,7 @@ local function saveConfig(force: boolean?)
 		autoReconnectEnabled = autoReconnectEnabled,
 		autoRunEnabled = autoRunEnabled,
 		autoSaveEnabled = autoSaveEnabled,
+		autoHopDeadBoss = autoHopDeadBoss,
 		autoEquipBestGear = autoEquipBestGear,
 		autoEquipBestTitle = autoEquipBestTitle,
 		autoClaimGifts = autoClaimGifts,
@@ -397,6 +475,7 @@ local function saveConfig(force: boolean?)
 		currentHeight = currentHeight,
 		profileName = Timers.profileSelected,
 		autoLoadConfig = Timers.autoLoadConfig,
+		shopTravelMode = ShopSys.travelMode,
 	}
 	local ok, json = pcall(HttpService.JSONEncode, HttpService, data)
 	if ok and type(json) == "string" then
@@ -459,7 +538,13 @@ end
 	end
 	if type(cfg.farmTweenSpeed) == "number" then farmTweenSpeed = clampTweenSpeed(cfg.farmTweenSpeed) end
 	if type(cfg.mineTweenSpeed) == "number" then mineTweenSpeed = clampTweenSpeed(cfg.mineTweenSpeed) end
-	if type(cfg.autoSkills) == "boolean" then autoSkills = cfg.autoSkills end
+	if type(cfg.skillButtons) == "table" then
+		for _, k in ipairs(SKILL_KEYS) do
+			if type(cfg.skillButtons[k]) == "boolean" then
+				Timers.skillButtons[k] = cfg.skillButtons[k]
+			end
+		end
+	end
 	if type(cfg.autoRespawnTown) == "boolean" then autoRespawnTown = cfg.autoRespawnTown end
 	if type(cfg.autoSprint) == "boolean" then autoSprint = cfg.autoSprint end
 	if type(cfg.autoHpPot) == "boolean" then autoHpPot = cfg.autoHpPot end
@@ -477,11 +562,15 @@ end
 	if type(cfg.antiAfkEnabled) == "boolean" then antiAfkEnabled = cfg.antiAfkEnabled end
 	if type(cfg.autoReconnectEnabled) == "boolean" then autoReconnectEnabled = cfg.autoReconnectEnabled end
 	if type(cfg.autoRunEnabled) == "boolean" then autoRunEnabled = cfg.autoRunEnabled end
+	if type(cfg.autoHopDeadBoss) == "boolean" then autoHopDeadBoss = cfg.autoHopDeadBoss end
 	if type(cfg.autoEquipBestGear) == "boolean" then autoEquipBestGear = cfg.autoEquipBestGear end
 	if type(cfg.autoEquipBestTitle) == "boolean" then autoEquipBestTitle = cfg.autoEquipBestTitle end
 	if type(cfg.autoClaimGifts) == "boolean" then autoClaimGifts = cfg.autoClaimGifts end
 	if type(cfg.profileName) == "string" and cfg.profileName ~= "" then Timers.profileSelected = cfg.profileName end
 	if type(cfg.autoLoadConfig) == "boolean" then Timers.autoLoadConfig = cfg.autoLoadConfig end
+	if cfg.shopTravelMode == "hop" or cfg.shopTravelMode == "walk" or cfg.shopTravelMode == "tween" then
+		ShopSys.travelMode = cfg.shopTravelMode
+	end
 	if type(cfg.currentWidth) == "number" and type(cfg.currentHeight) == "number" then
 		currentWidth, currentHeight = clampWindowToViewport(cfg.currentWidth, cfg.currentHeight)
 	end
@@ -633,22 +722,12 @@ end
 
 local BRAMBLEFORD_ZONES = { Town = true, Field = true, Highlands = true, Desert = true }
 local ALDERMERE_ZONES = { Aldermere = true, Whisperwood = true, Frostpeak = true, SunkenRuins = true }
-local JADEGROVE_ZONES = { Jadegrove = true, BambooGrove = true, LotusMarsh = true, CloudstepPeaks = true }
-
-local function zoneMinLevel(zoneName: string, fallback: number): number
-	local z = GameConfig.Zones and GameConfig.Zones[zoneName]
-	return (z and (tonumber(z.MinLevel) or tonumber(z.RecommendedLevel) or tonumber(z.Order))) or fallback
-end
 
 local function isZoneReachable(targetZone: string, currentZone: string): boolean
-	local lv = tonumber(LocalPlayer:GetAttribute("Level")) or 1
 	if ALDERMERE_ZONES[targetZone] and BRAMBLEFORD_ZONES[currentZone] then
-		if lv < zoneMinLevel("Aldermere", 30) then
-			return false
-		end
-	end
-	if JADEGROVE_ZONES[targetZone] and (BRAMBLEFORD_ZONES[currentZone] or ALDERMERE_ZONES[currentZone]) then
-		if lv < zoneMinLevel("Jadegrove", 60) then
+		local lv = tonumber(LocalPlayer:GetAttribute("Level")) or 1
+		local reqLv = (GameConfig.Zones and GameConfig.Zones.Aldermere and tonumber(GameConfig.Zones.Aldermere.Order)) or 30
+		if lv < reqLv then
 			return false
 		end
 	end
@@ -695,11 +774,115 @@ local function getDesiredFarmZone(currentZone: string): (string?, string?)
 	return ((currentZone == "Town") and "Field" or currentZone), nil
 end
 
+-- Server hop for dead bosses (Auto Battle toggle, saved as autoHopDeadBoss).
+local function selectedDeadBossName(currentZone: string): string?
+	local foundSelected, allDead = false, true
+	local firstName: string? = nil
+	for enemyName, enabled in pairs(selectedEnemies) do
+		if enabled then
+			local info = knownEnemyMap[enemyName]
+			if info and info.Boss then
+				foundSelected = true
+				if not isBossKnownDead(enemyName, currentZone) then
+					allDead = false
+					break
+				end
+				firstName = firstName or enemyName
+			end
+		end
+	end
+	if foundSelected and allDead then
+		return firstName
+	end
+	return nil
+end
+
+local function pickHopServer(): (string?, string?)
+	local slr = ReplicatedStorage:FindFirstChild("ServerListRemotes")
+	local listRF = slr and slr:FindFirstChild("List")
+	if not (listRF and listRF:IsA("RemoteFunction")) then
+		return nil, nil
+	end
+	local ok, res = pcall(function()
+		return listRF:InvokeServer()
+	end)
+	if not (ok and type(res) == "table" and type(res.rows) == "table") then
+		return nil, nil
+	end
+	local myJob = game.JobId
+	local myCountry: string? = nil
+	for _, row in ipairs(res.rows) do
+		if type(row) == "table" and row.j == myJob then
+			myCountry = row.cc
+			break
+		end
+	end
+	local bestJob: string? = nil
+	local bestName: string? = nil
+	local bestScore = math.huge
+	for _, row in ipairs(res.rows) do
+		if type(row) == "table" and type(row.j) == "string" and row.j ~= "" and row.j ~= myJob then
+			local players = tonumber(row.p) or 0
+			local maxPlayers = tonumber(row.m) or 20
+			if players < maxPlayers then
+				local score = players + ((myCountry and row.cc ~= myCountry) and 1000 or 0)
+				if score < bestScore then
+					bestScore = score
+					bestJob = row.j
+					bestName = type(row.n) == "string" and row.n or nil
+				end
+			end
+		end
+	end
+	return bestJob, bestName
+end
+
+local function hopToAnotherServer(bossName: string): boolean
+	if not autoHopDeadBoss then
+		return false
+	end
+	local now = os.clock()
+	if Timers.hopInProgress then
+		return true
+	end
+	if now < (Timers.nextBossHopAt or 0) then
+		return false
+	end
+	local slr = ReplicatedStorage:FindFirstChild("ServerListRemotes")
+	local hopRF = slr and slr:FindFirstChild("Hop")
+	if not (hopRF and hopRF:IsA("RemoteFunction")) then
+		Timers.nextBossHopAt = now + 15
+		setActionStatus("Current Action: Boss dead - server list unavailable.")
+		return false
+	end
+	Timers.hopInProgress = true
+	Timers.hopRequestedAt = now
+	local jobId, serverName = pickHopServer()
+	if not jobId then
+		Timers.hopInProgress = false
+		Timers.nextBossHopAt = now + 15
+		setActionStatus("Current Action: Boss dead - no other server found, retrying...")
+		return false
+	end
+	setActionStatus(string.format("Current Action: %s dead - hopping to %s...", bossName, serverName or "another server"))
+	saveConfig(true)
+	local ok, res = pcall(function()
+		return hopRF:InvokeServer(jobId)
+	end)
+	if ok and res ~= false then
+		Timers.nextBossHopAt = os.clock() + 30
+		return true
+	end
+	Timers.hopInProgress = false
+	Timers.nextBossHopAt = os.clock() + 15
+	setActionStatus("Current Action: Server hop failed - retrying...")
+	return false
+end
+
 -- Map each OreType to its available zones once from QuestGuide.OreNodes()
 local oreZoneMap: { [string]: { [string]: boolean } } = {}
 local oreNodeZoneById: { [number]: string } = {}
-local oreNodeList = QuestGuide.OreNodes()
-for _, node in ipairs(oreNodeList) do
+for _, node in ipairs(QuestGuide.OreNodes()) do
 	if node.k and node.zone then
 		oreZoneMap[node.k] = oreZoneMap[node.k] or {}
 		oreZoneMap[node.k][node.zone] = true
@@ -709,196 +892,41 @@ for _, node in ipairs(oreNodeList) do
 	end
 end
 
-local function pickReachableMineZone(zoneSet: { [string]: boolean }, currentZone: string, currentIsTown: boolean): (string?, boolean)
-	if next(zoneSet) == nil then
-		return nil, false
-	end
-	if not currentIsTown and zoneSet[currentZone] then
-		return currentZone, false
-	end
-	local ordered: { string } = {}
-	local seen: { [string]: boolean } = {}
-	for _, zKey in ipairs({ "Field", "Desert", "Highlands" }) do
-		if zoneSet[zKey] then
-			ordered[#ordered + 1] = zKey
-			seen[zKey] = true
-		end
-	end
-	local rest: { string } = {}
-	for zKey in pairs(zoneSet) do
-		if not seen[zKey] then
-			rest[#rest + 1] = zKey
-		end
-	end
-	table.sort(rest)
-	for _, zKey in ipairs(rest) do
-		ordered[#ordered + 1] = zKey
-	end
-	for _, zKey in ipairs(ordered) do
-		if isZoneReachable(zKey, currentZone) then
-			return zKey, false
-		end
-	end
-	return nil, true
-end
-
-local function getPickaxePowerNow(character: Model?): number
-	for _, container in ipairs({ character, LocalPlayer:FindFirstChildOfClass("Backpack") }) do
-		if container then
-			for _, child in ipairs(container:GetChildren()) do
-				if child:IsA("Tool") and child:GetAttribute("ToolType") == "Pickaxe" then
-					return tonumber(child:GetAttribute("MinePower")) or 1
+local function getDesiredMineZone(currentZone: string): string
+	local currentIsTown = Timers.townOfZone(currentZone) == currentZone
+	if next(selectedOres) ~= nil then
+		local preferredOrder = { "Field", "Desert", "Highlands" }
+		if not currentIsTown then
+			for oreName, enabled in pairs(selectedOres) do
+				if enabled and oreZoneMap[oreName] and oreZoneMap[oreName][currentZone] then
+					return currentZone
 				end
 			end
 		end
-	end
-	return 1
-end
-
-local function getDesiredMineZone(currentZone: string): (string?, string?)
-	local currentIsTown = Timers.townOfZone(currentZone) == currentZone
-	if next(selectedOres) ~= nil then
-		-- Strict ore mode: only the selected ore types may be mined. Track
-		-- zones where a selected ore exists, and zones where one is currently
-		-- available (not on respawn timer) so multi-select moves to a live ore.
-		-- Ores above the current pickaxe power are ignored: the prompt rejects
-		-- the swing, so walking there would only park the miner forever.
-		local pickPower = getPickaxePowerNow(LocalPlayer.Character)
-		local candidateZones: { [string]: boolean } = {}
-		local availableZones: { [string]: boolean } = {}
-		local neededPower = 0
-		for _, node in ipairs(oreNodeList) do
-			if type(node) == "table" and type(node.k) == "string" and selectedOres[node.k] then
-				local zKey = node.zone
-				if zKey and Timers.townOfZone(zKey) ~= zKey then
-					local minPower = (GameConfig.Ores[node.k] and tonumber(GameConfig.Ores[node.k].MinPower)) or 1
-					if pickPower < minPower then
-						if minPower > neededPower then
-							neededPower = minPower
-						end
-					else
-						candidateZones[zKey] = true
-						local okAvail, avail = pcall(QuestGuide.OreAvailable, node.i)
-						if okAvail and avail then
-							availableZones[zKey] = true
-						end
+		for _, zKey in ipairs(preferredOrder) do
+			for oreName, enabled in pairs(selectedOres) do
+				if enabled and oreZoneMap[oreName] and oreZoneMap[oreName][zKey] then
+					return zKey
+				end
+			end
+		end
+		for oreName, enabled in pairs(selectedOres) do
+			if enabled and oreZoneMap[oreName] then
+				for zKey in pairs(oreZoneMap[oreName]) do
+					-- Never pick a safe-zone/town frame: no ores spawn there, so the
+					-- mine loop would sit next to the portal forever.
+					if Timers.townOfZone(zKey) ~= zKey then
+						return zKey
 					end
 				end
 			end
 		end
-		if next(candidateZones) == nil then
-			if neededPower > pickPower then
-				return nil, "Pickaxe Pwr " .. tostring(neededPower) .. " required (yours: " .. tostring(pickPower) .. ")..."
-			end
-			return nil, "Waiting for selected ore..."
-		end
-		-- Prefer zones that currently have an available selected node.
-		local preferredSet = next(availableZones) ~= nil and availableZones or candidateZones
-		local chosen, allLocked = pickReachableMineZone(preferredSet, currentZone, currentIsTown)
-		if chosen then
-			return chosen, nil
-		end
-		if allLocked then
-			return nil, "Waiting for selected ore (zone locked)..."
-		end
-		return nil, "Waiting for selected ore..."
 	end
 
 	if currentIsTown then
-		return "Field", nil
+		return "Field"
 	end
-	return currentZone, nil
-end
-
-local PREFERRED_MINE_ZONE_RANK = { Field = 1, Desert = 2, Highlands = 3 }
-
--- Balanced multi-ore picker: among selected, mineable, reachable and currently
--- available ores, pick the type with the fewest mined nodes this session
--- (ties prefer an available node in the current zone, then preferred zone
--- order). Keeps a 50/50 split when two or more ores are selected.
-local function chooseBalancedOreTarget(
-	currentZone: string,
-	myPos: Vector3,
-	pickPower: number,
-	lockedType: string?,
-	counts: { [string]: number }
-): (string?, string?, string?)
-	local currentIsTown = Timers.townOfZone(currentZone) == currentZone
-	local typeInfo: { [string]: { zone: string, rank: number, localDist: number, count: number } } = {}
-	local worldZones: { [string]: boolean } = {}
-	local neededPower = 0
-	local hasMineableSelected = false
-	for _, node in ipairs(oreNodeList) do
-		local ot = type(node) == "table" and node.k or nil
-		local zKey = type(node) == "table" and node.zone or nil
-		if type(ot) == "string" and zKey and selectedOres[ot] and Timers.townOfZone(zKey) ~= zKey then
-			local minPower = (GameConfig.Ores[ot] and tonumber(GameConfig.Ores[ot].MinPower)) or 1
-			if pickPower < minPower then
-				if minPower > neededPower then
-					neededPower = minPower
-				end
-			else
-				hasMineableSelected = true
-				worldZones[zKey] = true
-				if isZoneReachable(zKey, currentZone) then
-					local okAvail, avail = pcall(QuestGuide.OreAvailable, node.i)
-					if okAvail and avail then
-						local inCurrent = (not currentIsTown and zKey == currentZone)
-						local rank = inCurrent and 0 or (PREFERRED_MINE_ZONE_RANK[zKey] or 100)
-						local dist = 0
-						if inCurrent then
-							local pos = Vector3.new(tonumber(node.x) or 0, tonumber(node.y) or myPos.Y, tonumber(node.z) or 0)
-							dist = Vector2.new(pos.X - myPos.X, pos.Z - myPos.Z).Magnitude
-						end
-						local info = typeInfo[ot]
-						if not info then
-							typeInfo[ot] = { zone = zKey, rank = rank, localDist = dist, count = counts[ot] or 0 }
-						elseif rank < info.rank or (rank == info.rank and rank == 0 and dist < info.localDist) then
-							info.zone = zKey
-							info.rank = rank
-							info.localDist = dist
-						end
-					end
-				end
-			end
-		end
-	end
-
-	local chosenType: string? = nil
-	if lockedType and selectedOres[lockedType] and typeInfo[lockedType] then
-		chosenType = lockedType
-	else
-		local bestKey: string? = nil
-		for ot, info in pairs(typeInfo) do
-			if not bestKey then
-				bestKey = ot
-			else
-				local b = typeInfo[bestKey]
-				if info.count < b.count
-					or (info.count == b.count and (info.rank < b.rank
-						or (info.rank == b.rank and info.localDist < b.localDist)
-						or (info.rank == b.rank and info.localDist == b.localDist and ot < bestKey))) then
-					bestKey = ot
-				end
-			end
-		end
-		chosenType = bestKey
-	end
-	if chosenType and typeInfo[chosenType] then
-		return chosenType, typeInfo[chosenType].zone, nil
-	end
-
-	if not hasMineableSelected then
-		if neededPower > pickPower then
-			return nil, nil, "Pickaxe Pwr " .. tostring(neededPower) .. " required (yours: " .. tostring(pickPower) .. ")..."
-		end
-		return nil, nil, "Waiting for selected ore..."
-	end
-	local _, allLocked = pickReachableMineZone(worldZones, currentZone, currentIsTown)
-	if allLocked then
-		return nil, nil, "Waiting for selected ore (zone locked)..."
-	end
-	return nil, nil, "Waiting for selected ore..."
+	return currentZone
 end
 
 local function triggerPrompt(pr: ProximityPrompt, pickTool: Tool?)
@@ -961,22 +989,22 @@ local function triggerPrompt(pr: ProximityPrompt, pickTool: Tool?)
 end
 
 local function ensureDismounted()
-	if LocalPlayer:GetAttribute("Mounted") == true and RM.Mount and RM.Mount:IsA("RemoteEvent") then
+	if LocalPlayer:GetAttribute("Mounted") == true and MountRE and MountRE:IsA("RemoteEvent") then
 		local now = os.clock()
 		if (now - lastDismountAt) >= 0.4 then
 			lastDismountAt = now
-			pcall(RM.Mount.FireServer, RM.Mount, "Dismount")
+			pcall(MountRE.FireServer, MountRE, "Dismount")
 		end
 	end
 end
 
 local function ensureCombatReady(needUnsheath: boolean?)
 	ensureDismounted()
-	if needUnsheath and LocalPlayer:GetAttribute("Sheathed") == true and RM.SheathToggle and RM.SheathToggle:IsA("RemoteEvent") then
+	if needUnsheath and LocalPlayer:GetAttribute("Sheathed") == true and SheathToggleRE and SheathToggleRE:IsA("RemoteEvent") then
 		local now = os.clock()
 		if (now - lastUnsheathAt) >= 0.4 then
 			lastUnsheathAt = now
-			pcall(RM.SheathToggle.FireServer, RM.SheathToggle, false)
+			pcall(SheathToggleRE.FireServer, SheathToggleRE, false)
 		end
 	end
 end
@@ -1011,6 +1039,9 @@ end
 
 local function ensureWeapon(character: Model, humanoid: Humanoid): Tool?
 	ensureDismounted()
+	if LocalPlayer:GetAttribute("Mining") == "AutoMine" then
+		LocalPlayer:SetAttribute("Mining", nil)
+	end
 	local equipped = getWeaponTool(character)
 	if equipped then
 		return equipped
@@ -1038,7 +1069,7 @@ local function ensureWeapon(character: Model, humanoid: Humanoid): Tool?
 		end
 		return bpTool.Parent == character and bpTool or nil
 	end
-	-- Never keep a Pickaxe equipped during Auto Farm
+	-- Never keep a Pickaxe equipped during Auto Battle
 	for _, child in ipairs(character:GetChildren()) do
 		if child:IsA("Tool") and child:GetAttribute("ToolType") == "Pickaxe" then
 			humanoid:UnequipTools()
@@ -1080,6 +1111,9 @@ local lastPickaxeEquipAt = 0
 
 local function ensurePickaxe(character: Model, humanoid: Humanoid): Tool?
 	ensureDismounted()
+	if autoMine and LocalPlayer:GetAttribute("Mining") ~= true then
+		LocalPlayer:SetAttribute("Mining", "AutoMine")
+	end
 	local equipped = getPickaxeTool(character)
 	if equipped then
 		return equipped
@@ -1119,12 +1153,21 @@ local function ensurePickaxe(character: Model, humanoid: Humanoid): Tool?
 end
 
 local function getPickaxePower(character: Model): number
-	return getPickaxePowerNow(character)
+	for _, container in ipairs({ character, LocalPlayer:FindFirstChildOfClass("Backpack") }) do
+		if container then
+			for _, child in ipairs(container:GetChildren()) do
+				if child:IsA("Tool") and child:GetAttribute("ToolType") == "Pickaxe" then
+					return tonumber(child:GetAttribute("MinePower")) or 1
+				end
+			end
+		end
+	end
+	return 1
 end
 
 local function ensureSprint()
-	if autoSprint and RM.SetRun and RM.SetRun:IsA("RemoteEvent") and LocalPlayer:GetAttribute("Running") ~= true then
-		RM.SetRun:FireServer(true)
+	if autoSprint and SetRunRE and SetRunRE:IsA("RemoteEvent") and LocalPlayer:GetAttribute("Running") ~= true then
+		SetRunRE:FireServer(true)
 	end
 end
 
@@ -1181,7 +1224,7 @@ local function groundSnapY(x: number, refY: number, z: number): number
 	return refY
 end
 
-local function resolvePathStepTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state, forceDirect: boolean?): Vector3
+local function resolvePathStepTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state, forceDirect: boolean?, modeOverride: string?): Vector3
 	local flatDist = Vector2.new(dest.X - myHrp.Position.X, dest.Z - myHrp.Position.Z).Magnitude
 	local heightDiff = math.abs(dest.Y - myHrp.Position.Y)
 
@@ -1227,7 +1270,8 @@ local function resolvePathStepTarget(hum: Humanoid, myHrp: BasePart, dest: Vecto
 
 		local wp = state.waypoints[state.wpIndex]
 		if wp then
-			if wp.Action == Enum.PathWaypointAction.Jump and MOVE_MODES[autoMine and mineMoveModeIndex or farmMoveModeIndex] == "Walk" then
+			local walkMode = modeOverride and modeOverride == "Walk" or (not modeOverride and MOVE_MODES[autoMine and mineMoveModeIndex or farmMoveModeIndex] == "Walk")
+			if wp.Action == Enum.PathWaypointAction.Jump and walkMode then
 				hum.Jump = true
 			end
 			return wp.Position
@@ -1237,8 +1281,8 @@ local function resolvePathStepTarget(hum: Humanoid, myHrp: BasePart, dest: Vecto
 	return dest
 end
 
-local function moveToTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state, forceDirect: boolean?): number
-	local mode = MOVE_MODES[autoMine and mineMoveModeIndex or farmMoveModeIndex]
+local function moveToTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state, forceDirect: boolean?, modeOverride: string?): number
+	local mode = modeOverride or MOVE_MODES[autoMine and mineMoveModeIndex or farmMoveModeIndex]
 	-- Unseat guard: Tweening onto a seat/portal structure can leave the Humanoid
 	-- Seated (or PlatformStand), which pins movement forever. Force stand + hop.
 	local hs = hum:GetState()
@@ -1258,7 +1302,7 @@ local function moveToTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state
 	if state.freshMoveUntil and os.clock() < state.freshMoveUntil then
 		stepDest = dest
 	else
-		stepDest = resolvePathStepTarget(hum, myHrp, dest, state, forceDirect)
+		stepDest = resolvePathStepTarget(hum, myHrp, dest, state, forceDirect, modeOverride)
 	end
 
 	-- Progress / stuck detection for ALL modes (Tween/Teleport previously retried a blocked step forever, e.g. into a pole/slope).
@@ -1306,7 +1350,7 @@ local function moveToTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state
 
 	-- Hard watchdog (all modes): if we still haven't moved after recovery cycles,
 	-- drop everything stale and jump straight at the real destination.
-	-- NOTE: do not reset progressAt here — that masked the timeout and looped forever.
+	-- NOTE: do not reset progressAt here â€” that masked the timeout and looped forever.
 	if destFlatDist > 6 and state.progressAt and now - state.progressAt > 4.5 then
 		state.waypoints = nil
 		state.lastPathAt = 0
@@ -1343,15 +1387,10 @@ local function moveToTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state
 
 	-- Tween: smooth per-frame interpolation toward the step destination.
 	-- Speed is adjustable per feature (Farm/Mine boxes) and eased (ramp up/down)
-	-- so velocity never spikes instantly — sudden high speed is what trips the
+	-- so velocity never spikes instantly â€” sudden high speed is what trips the
 	-- Security Check. Hard cap = TWEEN_MAX_SPEED.
 	local dt = 1 / 60
 	local targetSpeed = clampTweenSpeed(autoMine and mineTweenSpeed or farmTweenSpeed)
-	if targetSpeed > TWEEN_WARN_SPEED - 5 then
-		-- Anti-detect silent guard: keep effective travel under the speed band
-		-- that is known to trip the Security Check, regardless of UI setting.
-		targetSpeed = TWEEN_WARN_SPEED - 5
-	end
 	if Timers.humanizeEnabled then
 		-- Smooth speed wobble + occasional micro-pause (bounded, never stalls travel).
 		local seed = state.humanSeed
@@ -1400,13 +1439,43 @@ end
 
 -- Inventory & Potion helpers (event-driven, zero loops)
 local function refreshInventory()
-	if not (RM.GetInventory and RM.GetInventory:IsA("RemoteFunction")) then
+	if not (GetInventoryRF and GetInventoryRF:IsA("RemoteFunction")) then
 		return
 	end
+	local bagState = ShopSys.bag
+	bagState.reqSeq += 1
+	local seq = bagState.reqSeq
 	task.spawn(function()
-		local ok, res = pcall(RM.GetInventory.InvokeServer, RM.GetInventory)
-		if ok and not unloaded and type(res) == "table" and type(res.Items) == "table" then
+		local ok, res = pcall(function()
+			return GetInventoryRF:InvokeServer()
+		end)
+		if ok and not unloaded and type(res) == "table" and type(res.Items) == "table" and seq >= bagState.appliedSeq then
+			bagState.appliedSeq = seq
 			inventoryItems = res.Items
+			local gear = {}
+			if type(res.Instances) == "table" then
+				for _, inst in ipairs(res.Instances) do
+					local id = type(inst) == "table" and inst.Id or nil
+					if id then
+						gear[id] = (gear[id] or 0) + 1
+					end
+				end
+			end
+			inventoryGearCounts = gear
+			if type(res.Bag) == "table" then
+				local used = tonumber(res.Bag.Used)
+				local cap = tonumber(res.Bag.Cap)
+				if used then
+					bagState.used = math.max(0, math.floor(used))
+				end
+				if cap and cap > 0 then
+					bagState.cap = math.floor(cap)
+				end
+			end
+			bagState.updatedAt = os.clock()
+			if ShopSys.onInventory then
+				ShopSys.onInventory()
+			end
 		end
 	end)
 end
@@ -1424,8 +1493,891 @@ local function scheduleInventoryRefresh()
 	end)
 end
 
+-- =========================================================================
+-- Shop (Remote Buy / Sell) — logic helpers
+-- =========================================================================
+do
+	local SHOP_KEYS = { "ItemShop", "WeaponShop", "Blacksmith" }
+	local SELL_SHOP_KEY = "ItemShop"
+	local STATION_POINTS = {
+		ItemShop = Vector3.new(-68, 7, 446),
+		WeaponShop = Vector3.new(-68, 7, 358),
+		Blacksmith = Vector3.new(-130, 7, 408),
+	}
+	local SHOP_NAMES = { ItemShop = "Item Shop", WeaponShop = "Weapon Shop", Blacksmith = "Blacksmith" }
+	local TRAVEL_MODE_LABELS = { hop = "Auto Hop", walk = "Walk", tween = "Tween" }
+	ShopSys.ShopKeys = SHOP_KEYS
+	ShopSys.ShopNames = SHOP_NAMES
+	ShopSys.StationPoints = STATION_POINTS
+	ShopSys.TravelModeLabels = TRAVEL_MODE_LABELS
+
+	function ShopSys.itemName(id)
+		local def = ItemDefs.Items and ItemDefs.Items[id]
+		return (def and tostring(def.name or id)) or tostring(id)
+	end
+
+	local function shopTown(shopKey)
+		local point = STATION_POINTS[shopKey]
+		if point and ShopBands and ShopBands.TownAt then
+			local ok, town = pcall(ShopBands.TownAt, point)
+			if ok and type(town) == "string" and town ~= "" then
+				return town
+			end
+		end
+		return "Town"
+	end
+
+	function ShopSys.getStock(shopKey)
+		local shops = GameConfig.Economy and GameConfig.Economy.Shops
+		local shop = shops and shops[shopKey]
+		if not (shop and type(shop.Stock) == "table") then
+			return {}
+		end
+		local town = shopTown(shopKey)
+		local job = LocalPlayer:GetAttribute("Job") or "Wayfarer"
+		local job2 = LocalPlayer:GetAttribute("Job2")
+		local list = {}
+		for _, entry in ipairs(shop.Stock) do
+			local allowed = true
+			if ShopBands and ShopBands.Allows then
+				local okA, allowA = pcall(ShopBands.Allows, town, entry)
+				if okA and allowA == false then
+					allowed = false
+				end
+			end
+			if allowed and ClassDefs and ClassDefs.BuyOk then
+				local id = tostring(entry.Item)
+				local okB, allowB = pcall(ClassDefs.BuyOk, job, job2, entry, ItemDefs.Items and ItemDefs.Items[id])
+				if okB and allowB == false then
+					allowed = false
+				end
+			end
+			if allowed then
+				list[#list + 1] = entry
+			end
+		end
+		return list
+	end
+
+	function ShopSys.isUnique(id)
+		if not ItemDefs.IsUnique then
+			return false
+		end
+		local ok, isU = pcall(ItemDefs.IsUnique, id)
+		return ok and isU == true
+	end
+
+	function ShopSys.shopAllUnique(shopKey)
+		local stock = ShopSys.getStock(shopKey)
+		if #stock == 0 then
+			return false
+		end
+		for _, entry in ipairs(stock) do
+			if not ShopSys.isUnique(tostring(entry.Item)) then
+				return false
+			end
+		end
+		return true
+	end
+
+	function ShopSys.getSellables()
+		local sellPrices = (GameConfig.Economy and GameConfig.Economy.SellPrices) or {}
+		local list = {}
+		for id, count in pairs(inventoryItems or {}) do
+			if type(count) == "number" and count > 0 then
+				local price = tonumber(sellPrices[id])
+				local def = ItemDefs.Items and ItemDefs.Items[id]
+				if price and price > 0 and def and not ShopSys.isUnique(id) then
+					list[#list + 1] = { id = id, name = tostring(def.name or id), price = price, count = count }
+				end
+			end
+		end
+		table.sort(list, function(a, b)
+			local an, bn = string.lower(a.name), string.lower(b.name)
+			if an == bn then
+				return a.id < b.id
+			end
+			return an < bn
+		end)
+		return list
+	end
+
+	function ShopSys.owned(id)
+		return (tonumber((inventoryItems or {})[id]) or 0) + (tonumber((inventoryGearCounts or {})[id]) or 0)
+	end
+
+	function ShopSys.isBagFull()
+		local bagState = ShopSys.bag
+		return bagState.cap > 0 and bagState.used >= bagState.cap
+	end
+
+	function ShopSys.setStatus(text, kind)
+		ShopSys.status = text
+		ShopSys.statusKind = kind or "info"
+		if ShopSys.refreshStatus then
+			ShopSys.refreshStatus()
+		end
+	end
+
+	function ShopSys.addLog(line)
+		table.insert(ShopSys.log, 1, line)
+		while #ShopSys.log > 8 do
+			table.remove(ShopSys.log)
+		end
+		if ShopSys.refreshLog then
+			ShopSys.refreshLog()
+		end
+	end
+
+	function ShopSys.buyOrder()
+		local order = {}
+		local total = 0
+		for _, entry in ipairs(ShopSys.getStock(ShopSys.shopKey)) do
+			local id = tostring(entry.Item)
+			if ShopSys.buySelected[id] then
+				local unique = ShopSys.isUnique(id)
+				local qty = unique and 1 or math.max(1, math.min(999, math.floor(tonumber(ShopSys.buyQty) or 1)))
+				local price = tonumber(entry.Price) or 0
+				order[#order + 1] = { id = id, name = ShopSys.itemName(id), qty = qty, price = price, unique = unique }
+				total += price * qty
+			end
+		end
+		return order, total
+	end
+
+	function ShopSys.buyTotal()
+		local _, total = ShopSys.buyOrder()
+		return total
+	end
+
+	function ShopSys.sellPlan()
+		local plan = {}
+		local total, kinds = 0, 0
+		for _, s in ipairs(ShopSys.getSellables()) do
+			local include, qty
+			if ShopSys.sellFull then
+				-- Full Stacks ON: sell every sellable item at full count except kept rows.
+				include = not ShopSys.sellKeep[s.id]
+				qty = s.count
+			else
+				include = ShopSys.sellSelected[s.id] == true
+				qty = math.min(math.max(1, math.floor(tonumber(ShopSys.sellQty) or 1)), s.count)
+			end
+			if include and s.count > 0 and qty > 0 then
+				plan[s.id] = qty
+				total += s.price * qty
+				kinds += 1
+			end
+		end
+		return plan, total, kinds
+	end
+
+	local function currentZone()
+		return tostring(LocalPlayer:GetAttribute("Zone") or "Town")
+	end
+
+	local function hasRemotePass()
+		return LocalPlayer:GetAttribute("RemoteShopOwned") == true
+	end
+
+	local function liveCharacter()
+		local char = LocalPlayer.Character
+		if not (char and char.Parent) then
+			return nil, nil
+		end
+		local hrp = char:FindFirstChild("HumanoidRootPart")
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
+			return char, hrp
+		end
+		return nil, nil
+	end
+
+	local function findPortalNear(pos)
+		for _, container in ipairs({
+			workspace:FindFirstChild("Town") and workspace.Town:FindFirstChild("Portals"),
+			workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Portals"),
+		}) do
+			if container then
+				for _, portal in ipairs(container:GetChildren()) do
+					if portal:IsA("Model") or portal:IsA("BasePart") then
+						local pPos = portal:GetPivot().Position
+						if Vector2.new(pPos.X - pos.X, pPos.Z - pos.Z).Magnitude <= 18 then
+							return portal
+						end
+					end
+				end
+			end
+		end
+		return nil
+	end
+
+	local function portalPoint(fromZone, toZone)
+		if fromZone == toZone then
+			return nil
+		end
+		local portal = nil
+		if fromZone == "Town" then
+			local town = workspace:FindFirstChild("Town")
+			local portals = town and town:FindFirstChild("Portals")
+			portal = portals and portals:FindFirstChild("Portal_Town_" .. toZone)
+		end
+		if portal then
+			local pivot = portal:GetPivot().Position
+			return Vector3.new(pivot.X, pivot.Y + 2.5, pivot.Z)
+		end
+		local ok, pPos = pcall(QuestGuide.PortalTo, fromZone, toZone)
+		if ok and typeof(pPos) == "Vector3" then
+			-- Other zones only stream their own portal models, so fall back to the route coordinate.
+			local near = findPortalNear(pPos)
+			local pivot = near and near:GetPivot().Position or pPos
+			return Vector3.new(pivot.X, pivot.Y + 2.5, pivot.Z)
+		end
+		return nil
+	end
+
+	local function haltShopMovement()
+		local char, hrp = liveCharacter()
+		if char and hrp then
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if hum then
+				hum:MoveTo(hrp.Position)
+			end
+			hrp.AssemblyLinearVelocity = Vector3.zero
+		end
+	end
+
+	local function pointInsideFrame(frame: Frame, x: number, y: number): boolean
+		local p = frame.AbsolutePosition
+		local s = frame.AbsoluteSize
+		local m = 4
+		return x >= p.X - m and x <= p.X + s.X + m and y >= p.Y - m and y <= p.Y + s.Y + m
+	end
+
+	local function pointInsideFrameAnyInset(frame: Frame, x: number, y: number): boolean
+		if pointInsideFrame(frame, x, y) then
+			return true
+		end
+		local inset = game:GetService("GuiService"):GetGuiInset()
+		if inset.Y ~= 0 then
+			if pointInsideFrame(frame, x, y + inset.Y) then
+				return true
+			end
+			if pointInsideFrame(frame, x, y - inset.Y) then
+				return true
+			end
+		end
+		if inset.X ~= 0 then
+			if pointInsideFrame(frame, x + inset.X, y) then
+				return true
+			end
+			if pointInsideFrame(frame, x - inset.X, y) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function inputInsideFkerUI(input)
+		local frame = fkerMainFrame
+		if not (frame and frame.Parent) then
+			return false
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 then
+			local m = UserInputService:GetMouseLocation()
+			if pointInsideFrameAnyInset(frame, m.X, m.Y) then
+				return true
+			end
+		end
+		local pos = input.Position
+		if pointInsideFrameAnyInset(frame, pos.X, pos.Y) then
+			return true
+		end
+		return false
+	end
+
+	function ShopSys.checkCancel()
+		if ShopSys.cancelRequested then
+			return true
+		end
+		if not ShopSys.busy then
+			return false
+		end
+		local busyUntil = tonumber(LocalPlayer:GetAttribute("SkillBusyUntil")) or 0
+		if busyUntil > workspace:GetServerTimeNow() and busyUntil ~= (tonumber(ShopSys.runStartSkillBusy) or 0) then
+			ShopSys.cancelRequested = true
+			ShopSys.cancelReason = "skill"
+			return true
+		end
+		return false
+	end
+
+	track(UserInputService.InputBegan:Connect(function(input, _gameProcessed)
+		if unloaded or not ShopSys.busy or ShopSys.cancelRequested then
+			return
+		end
+		local ut = input.UserInputType
+		if ut == Enum.UserInputType.Keyboard then
+			if input.KeyCode == Enum.KeyCode.Unknown or UserInputService:GetFocusedTextBox() then
+				return
+			end
+			ShopSys.cancelRequested = true
+			ShopSys.cancelReason = "key"
+		elseif ut == Enum.UserInputType.MouseButton1 or ut == Enum.UserInputType.Touch then
+			if inputInsideFkerUI(input) then
+				return
+			end
+			ShopSys.cancelRequested = true
+			ShopSys.cancelReason = ut == Enum.UserInputType.Touch and "touch" or "click"
+		elseif ut == Enum.UserInputType.Gamepad1 then
+			if input.KeyCode ~= Enum.KeyCode.Unknown then
+				ShopSys.cancelRequested = true
+				ShopSys.cancelReason = "gamepad"
+			end
+		end
+	end))
+
+	track(UserInputService.InputChanged:Connect(function(input, _gameProcessed)
+		if unloaded or not ShopSys.busy or ShopSys.cancelRequested then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.Gamepad1
+			and (input.KeyCode == Enum.KeyCode.Thumbstick1 or input.KeyCode == Enum.KeyCode.Thumbstick2)
+			and input.Position.Magnitude > 0.25 then
+			ShopSys.cancelRequested = true
+			ShopSys.cancelReason = "gamepad"
+		end
+	end))
+
+	local function hopToZone(targetZone, timeout)
+		if currentZone() == targetZone then
+			return true, nil
+		end
+		local from = currentZone()
+		local point = portalPoint(from, targetZone)
+		if not point then
+			return false, "No portal route from " .. from .. " to " .. targetZone
+		end
+		local t0 = os.clock()
+		local limit = timeout or 6
+		while os.clock() - t0 < limit do
+			if unloaded then
+				return false, "Unloaded"
+			end
+			if ShopSys.checkCancel() then
+				haltShopMovement()
+				return false, "Stopped"
+			end
+			local char, hrp = liveCharacter()
+			if char and hrp then
+				char:PivotTo(CFrame.new(point))
+				hrp.AssemblyLinearVelocity = Vector3.zero
+			end
+			task.wait(0.05)
+			if currentZone() == targetZone then
+				task.wait(0.35)
+				return true, nil
+			end
+		end
+		return false, "Portal travel to " .. targetZone .. " timed out"
+	end
+
+	local function placeAt(point)
+		local char, hrp = liveCharacter()
+		if not (char and hrp) then
+			return false
+		end
+		char:PivotTo(CFrame.new(point))
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		task.wait(0.5)
+		if ShopSys.checkCancel() then
+			haltShopMovement()
+			return false
+		end
+		return true
+	end
+
+	local function walkMoveTo(dest: Vector3, travelMode: string, timeout: number?)
+		local modeName = travelMode == "tween" and "Tween" or "Walk"
+		local state = {}
+		local t0 = os.clock()
+		local limit = timeout or 55
+		while os.clock() - t0 < limit do
+			if unloaded then
+				return false, "Unloaded"
+			end
+			if ShopSys.checkCancel() then
+				haltShopMovement()
+				return false, "Stopped"
+			end
+			local char, hrp = liveCharacter()
+			if not (char and hrp) then
+				return false, "Character unavailable while moving"
+			end
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if not hum then
+				return false, "Character unavailable while moving"
+			end
+			local flat = Vector2.new(dest.X - hrp.Position.X, dest.Z - hrp.Position.Z).Magnitude
+			if flat <= 2.0 and math.abs(dest.Y - hrp.Position.Y) <= 6 then
+				hum:MoveTo(hrp.Position)
+				task.wait(0.12)
+				return true, nil
+			end
+			local dt = moveToTarget(hum, hrp, dest, state, false, modeName)
+			task.wait(dt)
+		end
+		return false, "Movement timed out"
+	end
+
+	local function walkTravelToZone(targetZone: string, travelMode: string, timeout: number?)
+		if currentZone() == targetZone then
+			return true, nil
+		end
+		local modeName = travelMode == "tween" and "Tween" or "Walk"
+		local state = {}
+		local t0 = os.clock()
+		local limit = timeout or 40
+		while os.clock() - t0 < limit do
+			if unloaded then
+				return false, "Unloaded"
+			end
+			if ShopSys.checkCancel() then
+				haltShopMovement()
+				return false, "Stopped"
+			end
+			local zoneNow = currentZone()
+			if zoneNow == targetZone then
+				task.wait(0.35)
+				return true, nil
+			end
+			local char, hrp = liveCharacter()
+			if not (char and hrp) then
+				return false, "Character unavailable while travelling"
+			end
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if not hum then
+				return false, "Character unavailable while travelling"
+			end
+			local dest = getPortalBetweenZones(zoneNow, targetZone)
+			if not dest then
+				return false, "No portal route from " .. zoneNow .. " to " .. targetZone
+			end
+			local flat = Vector2.new(dest.X - hrp.Position.X, dest.Z - hrp.Position.Z).Magnitude
+			if flat <= 3.0 then
+				-- Standing in the portal: keep nudging the humanoid onto it so the touch fires.
+				hum:MoveTo(dest)
+				task.wait(0.15)
+			else
+				local dt = moveToTarget(hum, hrp, dest, state, false, modeName)
+				task.wait(dt)
+			end
+			local afterZone = currentZone()
+			if afterZone ~= zoneNow then
+				if afterZone == targetZone then
+					task.wait(0.35)
+					return true, nil
+				end
+				return false, "Unexpected zone while travelling"
+			end
+		end
+		if currentZone() == targetZone then
+			task.wait(0.35)
+			return true, nil
+		end
+		return false, "Portal travel to " .. targetZone .. " timed out"
+	end
+
+	local function resultText(res)
+		if type(res) == "table" then
+			if res.ok then
+				return true, ""
+			end
+			return false, tostring(res.msg or "Request failed.")
+		end
+		if type(res) == "string" and res ~= "" then
+			return false, res
+		end
+		return false, "Request failed."
+	end
+
+	-- Server position replication can lag a beat after a teleport, so retry once at the same spot.
+	local function callAtStation(station, fn, travelMode)
+		if ShopSys.checkCancel() then
+			return false, nil, "Stopped"
+		end
+		local okCall, res = pcall(fn)
+		local okRes, resMsg = false, "Request failed."
+		if okCall then
+			okRes, resMsg = resultText(res)
+		else
+			resMsg = tostring(res)
+		end
+		if not okRes and station and string.find(tostring(resMsg), "Walk up to the shopkeeper", 1, true) then
+			task.wait(0.15)
+			if ShopSys.checkCancel() then
+				return false, nil, "Stopped"
+			end
+			local approached
+			if travelMode == "walk" or travelMode == "tween" then
+				approached = walkMoveTo(station, travelMode, 20)
+			else
+				approached = placeAt(station)
+			end
+			if approached then
+				task.wait(0.15)
+				okCall, res = pcall(fn)
+				if okCall then
+					okRes, resMsg = resultText(res)
+				else
+					resMsg = tostring(res)
+				end
+			end
+		end
+		return okRes, res, resMsg
+	end
+
+	function ShopSys.restoreCharacter(origZone, origCF, travelled, travelMode)
+		if ShopSys.checkCancel() then
+			haltShopMovement()
+			return false, "Stopped"
+		end
+		if travelMode == "walk" or travelMode == "tween" then
+			local errZone, errBack
+			if travelled then
+				local okZone
+				okZone, errZone = walkTravelToZone(origZone, travelMode, 40)
+				if not okZone then
+					if ShopSys.checkCancel() then
+						haltShopMovement()
+						return false, "Stopped"
+					end
+					-- Never strand the character: snap back and hold through the server check.
+					errBack = errZone
+				end
+			end
+			if not errBack then
+				local okBack, moveErr = walkMoveTo(origCF.Position, travelMode, 55)
+				if not okBack then
+					if ShopSys.checkCancel() then
+						haltShopMovement()
+						return false, "Stopped"
+					end
+					errBack = moveErr
+				end
+			end
+			if not errBack then
+				local char, hrp = liveCharacter()
+				if char and hrp then
+					char:PivotTo(origCF)
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					task.wait(0.3)
+					if ShopSys.checkCancel() then
+						haltShopMovement()
+						return false, "Stopped"
+					end
+					return true, nil
+				end
+				errBack = "Character unavailable while returning"
+			end
+			local t0 = os.clock()
+			local char, hrp = liveCharacter()
+			while os.clock() - t0 < 1.2 do
+				if ShopSys.checkCancel() then
+					haltShopMovement()
+					return false, "Stopped"
+				end
+				if char and hrp then
+					char:PivotTo(origCF)
+					hrp.AssemblyLinearVelocity = Vector3.zero
+				end
+				task.wait(0.08)
+				char, hrp = liveCharacter()
+			end
+			return false, errBack
+		end
+		if travelled then
+			local okZone, errZone = hopToZone(origZone)
+			if not okZone then
+				return false, errZone
+			end
+		end
+		local t0 = os.clock()
+		local char, hrp = liveCharacter()
+		while (not (char and hrp)) and os.clock() - t0 < 2.5 do
+			task.wait(0.1)
+			char, hrp = liveCharacter()
+		end
+		if not (char and hrp) then
+			return false, "Character unavailable while returning"
+		end
+		-- Hold the spot through the server's teleport check window so the return sticks.
+		local holdUntil = os.clock() + 1.7
+		while os.clock() < holdUntil do
+			if ShopSys.checkCancel() then
+				haltShopMovement()
+				return false, "Stopped"
+			end
+			char, hrp = liveCharacter()
+			if char and hrp then
+				char:PivotTo(origCF)
+				hrp.AssemblyLinearVelocity = Vector3.zero
+			end
+			task.wait(0.08)
+		end
+		if ShopSys.checkCancel() then
+			haltShopMovement()
+			return false, "Stopped"
+		end
+		char, hrp = liveCharacter()
+		if char and hrp then
+			char:PivotTo(origCF)
+			hrp.AssemblyLinearVelocity = Vector3.zero
+			task.wait(0.2)
+			return true, nil
+		end
+		return false, "Character unavailable while returning"
+	end
+
+	function ShopSys.run(kind, opts): boolean
+		if ShopSys.busy or unloaded then
+			return false
+		end
+		local fromFarm = type(opts) == "table" and opts.fromFarm == true
+		if autoFarm or autoMine then
+			if not (fromFarm and autoFarm and not autoMine) then
+				ShopSys.setStatus("Turn Auto Battle / Auto Mine OFF first.", "err")
+				return false
+			end
+		end
+		if not (RM.ShopBuy and RM.ShopSell and RM.ShopBuy:IsA("RemoteFunction") and RM.ShopSell:IsA("RemoteFunction")) then
+			ShopSys.setStatus("Shop remotes unavailable.", "err")
+			return false
+		end
+		local char0, hrp0 = liveCharacter()
+		if not (char0 and hrp0) then
+			ShopSys.setStatus("Character not ready.", "err")
+			return false
+		end
+		local origZone = currentZone()
+		local travelMode = ShopSys.travelMode
+		if travelMode ~= "walk" and travelMode ~= "tween" then
+			travelMode = "hop"
+		end
+		local shopKey = ShopSys.shopKey
+		local order = nil
+		if kind == "buy" then
+			local total
+			order, total = ShopSys.buyOrder()
+			if #order == 0 then
+				ShopSys.setStatus("Select at least one item to buy.", "err")
+				return false
+			end
+			local coins = tonumber(LocalPlayer:GetAttribute("Coins")) or 0
+			if total > coins then
+				ShopSys.setStatus(string.format("Not enough Runes: need %d R, have %d R.", total, coins), "err")
+				return false
+			end
+		else
+			local _, _, kinds = ShopSys.sellPlan()
+			if kinds == 0 then
+				ShopSys.setStatus("Select at least one item to sell.", "err")
+				return false
+			end
+		end
+		local useRemote = hasRemotePass()
+		if not useRemote and origZone ~= "Town" then
+			if not portalPoint(origZone, "Town") then
+				ShopSys.setStatus("No portal route from " .. origZone .. " to Town.", "err")
+				return false
+			end
+			if not portalPoint("Town", origZone) then
+				ShopSys.setStatus("No portal route back from Town to " .. origZone .. ".", "err")
+				return false
+			end
+			if travelMode ~= "hop" then
+				if not getPortalBetweenZones(origZone, "Town") then
+					ShopSys.setStatus("No walkable portal from " .. origZone .. " to Town.", "err")
+					return false
+				end
+				if not getPortalBetweenZones("Town", origZone) and not portalPoint("Town", origZone) then
+					ShopSys.setStatus("No walkable portal back from Town to " .. origZone .. ".", "err")
+					return false
+				end
+			end
+		end
+
+		local origCF = hrp0.CFrame
+		ShopSys.cancelRequested = false
+		ShopSys.cancelReason = nil
+		ShopSys.runStartSkillBusy = tonumber(LocalPlayer:GetAttribute("SkillBusyUntil")) or 0
+		ShopSys.lastRunOk = false
+		ShopSys.busy = true
+		if ShopSys.refreshAll then
+			ShopSys.refreshAll()
+		end
+		ShopSys.setStatus("Preparing " .. (kind == "buy" and "purchase" or "sale") .. "...", "info")
+		task.spawn(function()
+			local didTravel = false
+			local moved = false
+			local lastText, lastKind = nil, nil
+			local fatalMsg = nil
+			local runOk, runErr = pcall(function()
+				local keyArg = "Remote"
+				local station = nil
+				if not useRemote then
+					keyArg = kind == "buy" and shopKey or SELL_SHOP_KEY
+					if origZone ~= "Town" then
+						moved = true
+						local travelLabel = travelMode == "tween" and "Tweening to Town shop..." or (travelMode == "walk" and "Walking to Town shop..." or "Travelling to Town shop...")
+						ShopSys.setStatus(travelLabel, "info")
+						local okHop, hopErr
+						if travelMode == "hop" then
+							okHop, hopErr = hopToZone("Town")
+						else
+							okHop, hopErr = walkTravelToZone("Town", travelMode, 40)
+						end
+						if okHop then
+							didTravel = true
+						else
+							fatalMsg = hopErr or "Could not reach Town"
+							return
+						end
+					end
+					station = STATION_POINTS[keyArg] or STATION_POINTS.ItemShop
+					moved = true
+					if travelMode == "hop" then
+						if not placeAt(station) then
+							fatalMsg = "Character unavailable at the shop"
+							return
+						end
+					else
+						ShopSys.setStatus(travelMode == "tween" and "Tweening to the shopkeeper..." or "Walking to the shopkeeper...", "info")
+						local okApproach, approachErr = walkMoveTo(station, travelMode, 55)
+						if not okApproach then
+							fatalMsg = approachErr or "Could not reach the shopkeeper"
+							return
+						end
+					end
+				end
+
+				if kind == "buy" then
+					for _, item in ipairs(order or {}) do
+						if unloaded or ShopSys.checkCancel() then
+							break
+						end
+						local okRes, res, resMsg = callAtStation(station, function()
+							return RM.ShopBuy:InvokeServer(keyArg, item.id, item.qty)
+						end, travelMode)
+						if okRes then
+							local amount = item.qty
+							if item.unique then
+								amount = 1
+							else
+								local returned = type(res) == "table" and tonumber(res.amount) or nil
+								if returned and returned > 0 then
+									amount = math.floor(returned)
+								end
+							end
+							local line = string.format("Bought %s x%d for %d R", item.name, amount, item.price * amount)
+							lastText, lastKind = line, "ok"
+							ShopSys.addLog(line)
+							ShopSys.setStatus(line, "ok")
+						else
+							local line = string.format("%s: %s", item.name, resMsg)
+							lastText, lastKind = line, "err"
+							ShopSys.addLog(line)
+							ShopSys.setStatus(line, "err")
+						end
+						task.wait(0.5)
+					end
+				elseif not ShopSys.checkCancel() then
+					local plan, total, kinds = ShopSys.sellPlan()
+					if kinds == 0 then
+						fatalMsg = "Nothing selected to sell"
+					else
+						local okRes, res, resMsg = callAtStation(station, function()
+							return RM.ShopSell:InvokeServer(keyArg, plan)
+						end, travelMode)
+						if okRes then
+							local earned = type(res) == "table" and tonumber(res.coins) or nil
+							earned = earned or total
+							local soldKinds = 0
+							if type(res) == "table" and type(res.sold) == "table" then
+								for _ in pairs(res.sold) do
+									soldKinds += 1
+								end
+							end
+							if soldKinds == 0 then
+								soldKinds = kinds
+							end
+							local line = string.format("Sold %d stack%s for %d R", soldKinds, soldKinds == 1 and "" or "s", earned)
+							lastText, lastKind = line, "ok"
+							ShopSys.addLog(line)
+							ShopSys.setStatus(line, "ok")
+							if not ShopSys.sellFull then
+								table.clear(ShopSys.sellSelected)
+							end
+						else
+							local line = "Sell failed: " .. resMsg
+							lastText, lastKind = line, "err"
+							ShopSys.addLog(line)
+							ShopSys.setStatus(line, "err")
+						end
+						task.wait(0.35)
+					end
+				end
+			end)
+			if not runOk then
+				fatalMsg = tostring(runErr)
+			end
+
+			if ShopSys.checkCancel() then
+				haltShopMovement()
+				ShopSys.addLog("Stopped: move / attack / skill input.")
+				ShopSys.setStatus("Shop stopped: player input.", "info")
+			else
+				-- Always put the character back where it started, even when a call failed.
+				if didTravel then
+					ShopSys.setStatus("Returning to " .. origZone .. "...", "info")
+					local okBack, backErr = ShopSys.restoreCharacter(origZone, origCF, true, travelMode)
+					if not okBack and not ShopSys.checkCancel() then
+						ShopSys.addLog("Return warning: " .. tostring(backErr))
+					end
+				elseif moved then
+					ShopSys.restoreCharacter(origZone, origCF, false, travelMode)
+				end
+
+				if ShopSys.checkCancel() then
+					haltShopMovement()
+					ShopSys.addLog("Stopped: move / attack / skill input.")
+					ShopSys.setStatus("Shop stopped: player input.", "info")
+				elseif fatalMsg then
+					ShopSys.addLog("Stopped: " .. tostring(fatalMsg))
+					ShopSys.setStatus(tostring(fatalMsg), "err")
+				elseif lastText then
+					ShopSys.setStatus(lastText, lastKind or "info")
+				end
+			end
+			ShopSys.lastRunOk = not ShopSys.checkCancel() and fatalMsg == nil and lastKind == "ok"
+			ShopSys.cancelRequested = false
+			ShopSys.cancelReason = nil
+			ShopSys.runStartSkillBusy = 0
+			ShopSys.busy = false
+			ShopSys.lastRunFinishedAt = os.clock()
+			if ShopSys.refreshAll then
+				ShopSys.refreshAll()
+			end
+			refreshInventory()
+		end)
+		return true
+	end
+end
+
 -- Titles: owned list + best bonus come from GetAchievements() rows;
 -- equipping is AchvAction:InvokeServer("Equip", rowId). Verified live.
+local GetAchievementsRF: RemoteFunction? = Remotes:FindFirstChild("GetAchievements") :: RemoteFunction?
+local AchvActionRF: RemoteFunction? = Remotes:FindFirstChild("AchvAction") :: RemoteFunction?
 
 local function scoreTitleBonus(bonusText: string?): number
 	if type(bonusText) ~= "string" then
@@ -1446,11 +2398,11 @@ local function scoreTitleBonus(bonusText: string?): number
 end
 
 local function fetchBestOwnedTitleRow(): (string?, string?)
-	if not (RM.GetAchievements and RM.GetAchievements:IsA("RemoteFunction")) then
+	if not (GetAchievementsRF and GetAchievementsRF:IsA("RemoteFunction")) then
 		return nil, nil
 	end
 	local ok, res = pcall(function()
-		return RM.GetAchievements:InvokeServer()
+		return GetAchievementsRF:InvokeServer()
 	end)
 	if not (ok and type(res) == "table" and type(res.rows) == "table") then
 		return nil, nil
@@ -1475,7 +2427,7 @@ local function fetchBestOwnedTitleRow(): (string?, string?)
 end
 
 local function doEquipBestTitle()
-	if unloaded or not (RM.AchvAction and RM.AchvAction:IsA("RemoteFunction")) then
+	if unloaded or not (AchvActionRF and AchvActionRF:IsA("RemoteFunction")) then
 		return
 	end
 	local bestId, bestTitle = fetchBestOwnedTitleRow()
@@ -1487,14 +2439,14 @@ local function doEquipBestTitle()
 		return
 	end
 	pcall(function()
-		return RM.AchvAction:InvokeServer("Equip", bestId)
+		return AchvActionRF:InvokeServer("Equip", bestId)
 	end)
 	-- Also show it on the nameplate when the game tracks a display title separately.
 	task.wait(0.3)
 	local disp = LocalPlayer:GetAttribute("ShownTitle") or LocalPlayer:GetAttribute("DisplayTitle")
 	if disp == nil then
 		pcall(function()
-			return RM.AchvAction:InvokeServer("Show", bestId)
+			return AchvActionRF:InvokeServer("Show", bestId)
 		end)
 	end
 end
@@ -1594,7 +2546,7 @@ function CraftSys.canAffordRecipe(recipe: any): boolean
 end
 
 function CraftSys.doCraftBest()
-	if unloaded or not (RM.Craft and RM.Craft:IsA("RemoteFunction")) then
+	if unloaded or not (CraftRF and CraftRF:IsA("RemoteFunction")) then
 		return
 	end
 	local recipes = GameConfig.Crafting and GameConfig.Crafting.Recipes
@@ -1620,7 +2572,7 @@ function CraftSys.doCraftBest()
 		return
 	end
 	local ok, res = pcall(function()
-		return RM.Craft:InvokeServer(best.Id)
+		return CraftRF:InvokeServer(best.Id)
 	end)
 	if ok and type(res) == "table" and res.ok then
 		scheduleInventoryRefresh()
@@ -1648,13 +2600,13 @@ function CraftSys.schedule()
 end
 
 local function scheduleEquipBestGear()
-	if not autoEquipBestGear or unloaded or Timers.equipBestPending or not (RM.EquipBest and RM.EquipBest:IsA("RemoteFunction")) then
+	if not autoEquipBestGear or unloaded or Timers.equipBestPending or not (EquipBestRF and EquipBestRF:IsA("RemoteFunction")) then
 		return
 	end
 	local elapsed = os.clock() - Timers.lastEquipBestAt
 	if elapsed >= 0.8 then
 		Timers.lastEquipBestAt = os.clock()
-		task.spawn(pcall, RM.EquipBest.InvokeServer, RM.EquipBest)
+		task.spawn(pcall, EquipBestRF.InvokeServer, EquipBestRF)
 		return
 	end
 	Timers.equipBestPending = true
@@ -1662,18 +2614,18 @@ local function scheduleEquipBestGear()
 		Timers.equipBestPending = false
 		if autoEquipBestGear and not unloaded then
 			Timers.lastEquipBestAt = os.clock()
-			task.spawn(pcall, RM.EquipBest.InvokeServer, RM.EquipBest)
+			task.spawn(pcall, EquipBestRF.InvokeServer, EquipBestRF)
 		end
 	end)
 end
 
 local function tryClaimLoginGifts()
-	if not autoClaimGifts or unloaded or claimGiftsPending or not (RM.LoginReward and RM.LoginReward:IsA("RemoteFunction")) then
+	if not autoClaimGifts or unloaded or claimGiftsPending or not (LoginRewardRF and LoginRewardRF:IsA("RemoteFunction")) then
 		return
 	end
 	Timers.claimGiftsPending = true
 	task.spawn(function()
-		local ok, state = pcall(RM.LoginReward.InvokeServer, RM.LoginReward, "Get")
+		local ok, state = pcall(LoginRewardRF.InvokeServer, LoginRewardRF, "Get")
 		if ok and type(state) == "table" and not unloaded and autoClaimGifts then
 			local offset = LoginRewardDefs.LocalOffset()
 			local function claimTab(tabKey: string)
@@ -1682,7 +2634,7 @@ local function tryClaimLoginGifts()
 						return
 					end
 					task.wait(1.15)
-					local cOk, res = pcall(RM.LoginReward.InvokeServer, RM.LoginReward, "Claim", tabKey, offset)
+					local cOk, res = pcall(LoginRewardRF.InvokeServer, LoginRewardRF, "Claim", tabKey, offset)
 					if cOk and type(res) == "table" then
 						if res.ok then
 							break
@@ -1731,7 +2683,7 @@ local checkHpPotion: () -> ()
 local checkSpPotion: () -> ()
 
 local function usePotion(potionId: string, isHp: boolean): boolean
-	if not (RM.UseItem and RM.UseItem:IsA("RemoteEvent")) then
+	if not (UseItemRE and UseItemRE:IsA("RemoteEvent")) then
 		return false
 	end
 	if (inventoryItems[potionId] or 0) <= 0 then
@@ -1739,7 +2691,7 @@ local function usePotion(potionId: string, isHp: boolean): boolean
 	end
 
 	local now = os.clock()
-	RM.UseItem:FireServer(potionId)
+	UseItemRE:FireServer(potionId)
 	inventoryItems[potionId] = math.max(0, (inventoryItems[potionId] or 1) - 1)
 
 	local globalCd = (GameConfig.Consumables and tonumber(GameConfig.Consumables.Cooldown)) or 1
@@ -1898,8 +2850,8 @@ local function tryRespawnToTown()
 		return
 	end
 	lastDefeatAt = now
-	if RM.DefeatChoice and RM.DefeatChoice:IsA("RemoteEvent") then
-		RM.DefeatChoice:FireServer("Town")
+	if DefeatChoiceRE and DefeatChoiceRE:IsA("RemoteEvent") then
+		DefeatChoiceRE:FireServer("Town")
 	end
 end
 
@@ -1949,6 +2901,9 @@ local function rebuildSkillBar()
 	local attrName = (LocalPlayer:GetAttribute("SkillPreset") == 2) and "SkillBar2" or "SkillBar"
 	local raw = LocalPlayer:GetAttribute(attrName)
 	if type(raw) ~= "string" or raw == "" then
+		if Timers.refreshSkillButtons then
+			pcall(Timers.refreshSkillButtons)
+		end
 		return
 	end
 	local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
@@ -1960,10 +2915,13 @@ local function rebuildSkillBar()
 			end
 		end
 	end
+	if Timers.refreshSkillButtons then
+		pcall(Timers.refreshSkillButtons)
+	end
 end
 
 local function tryCastAutoSkills(hum: Humanoid, myPos: Vector3, target: Model?, targetPos: Vector3?, edgeDist: number?)
-	if securityCheckActive or not autoSkills or skillCasting or unloaded or not (RM.UseSkill and RM.UseSkill:IsA("RemoteFunction")) then
+	if securityCheckActive or skillCasting or unloaded or not (UseSkillRF and UseSkillRF:IsA("RemoteFunction")) then
 		return
 	end
 	ensureCombatReady(true)
@@ -1981,6 +2939,9 @@ local function tryCastAutoSkills(hum: Humanoid, myPos: Vector3, target: Model?, 
 	local curSP = tonumber(LocalPlayer:GetAttribute("SP")) or 0
 
 	for _, key in ipairs(SKILL_KEYS) do
+		if Timers.skillButtons[key] == false then
+			continue
+		end
 		local skillId = skillBarMap[key]
 		local def = getSkillDef(skillId)
 		if not def or def.Utility == "Stall" then
@@ -2020,7 +2981,7 @@ local function tryCastAutoSkills(hum: Humanoid, myPos: Vector3, target: Model?, 
 			if not isHeal and target then
 				pcall(TargetLock.Face, target, 0.25)
 			end
-			local ok, res = pcall(RM.UseSkill.InvokeServer, RM.UseSkill, skillId, castPos, false, nil)
+			local ok, res = pcall(UseSkillRF.InvokeServer, UseSkillRF, skillId, castPos, false, nil)
 			skillCasting = false
 			if ok and type(res) == "table" then
 				if res.ok then
@@ -2148,12 +3109,7 @@ local function findNearestMonsterSpawnFallback(myPos: Vector3, desiredZone: stri
 		local pos = Vector3.new(tonumber(entry.x) or 0, tonumber(entry.y) or myPos.Y, tonumber(entry.z) or 0)
 		local dist = Vector2.new(pos.X - myPos.X, pos.Z - myPos.Z).Magnitude
 		if hasFilter and not selectedEnemies[dispName] then
-			-- Global fallback: remember the nearest spawn of any mob in this zone.
-			if dist < anyDist then
-				anyDist = dist
-				anyPos = pos
-				anyName = dispName
-			end
+			-- Strict target mode: never walk to an unselected mob's spawn.
 			continue
 		end
 		if skipPos and Vector2.new(pos.X - skipPos.X, pos.Z - skipPos.Z).Magnitude < 32 then
@@ -2180,7 +3136,7 @@ local function findNearestMonsterSpawnFallback(myPos: Vector3, desiredZone: stri
 	return altPos, altName
 end
 
-local function findNearestAvailableOre(myPos: Vector3, pickPower: number, desiredZone: string?, onlyOreType: string?): Model?
+local function findNearestAvailableOre(myPos: Vector3, pickPower: number, desiredZone: string?): Model?
 	local hasFilter = next(selectedOres) ~= nil
 	local bestOre: Model? = nil
 	local bestDist = math.huge
@@ -2193,19 +3149,15 @@ local function findNearestAvailableOre(myPos: Vector3, pickPower: number, desire
 		if ot == "" then
 			continue
 		end
-		if onlyOreType and ot ~= onlyOreType then
-			continue
-		end
 		if hasFilter then
 			if not selectedOres[ot] then
 				continue
 			end
-		end
-		-- Never target an ore the current pickaxe cannot break, even when the
-		-- user selected it explicitly: the prompt rejects the swing anyway.
-		local minPower = (GameConfig.Ores[ot] and tonumber(GameConfig.Ores[ot].MinPower)) or 1
-		if pickPower < minPower then
-			continue
+		else
+			local minPower = (GameConfig.Ores[ot] and tonumber(GameConfig.Ores[ot].MinPower)) or 1
+			if pickPower < minPower then
+				continue
+			end
 		end
 
 		local oreId = ore:GetAttribute("OreId")
@@ -2249,7 +3201,7 @@ end
 -- Travel fallback: distant ores have no MinePrompt and hidden Ore until you get
 -- close, so findNearestAvailableOre returns nil and the miner would never move.
 -- Walk/tween/TP toward the nearest selected-type node from OreNodes() instead.
-local function findNearestOreSpotFallback(myPos: Vector3, desiredZone: string?, pickPower: number, onlyOreType: string?): (Vector3?, string?)
+local function findNearestOreSpotFallback(myPos: Vector3, desiredZone: string?): (Vector3?, string?)
 	local hasFilter = next(selectedOres) ~= nil
 	local bestPos: Vector3? = nil
 	local bestName: string? = nil
@@ -2262,23 +3214,10 @@ local function findNearestOreSpotFallback(myPos: Vector3, desiredZone: string?, 
 	end
 	for _, n in ipairs(nodes) do
 		if type(n) == "table" and type(n.k) == "string" then
-			if onlyOreType and n.k ~= onlyOreType then
-				continue
-			end
 			if hasFilter and not selectedOres[n.k] then
 				continue
 			end
 			if desiredZone and n.zone ~= desiredZone then
-				continue
-			end
-			local minPower = (GameConfig.Ores[n.k] and tonumber(GameConfig.Ores[n.k].MinPower)) or 1
-			if pickPower < minPower then
-				continue
-			end
-			-- Skip nodes on respawn timer so the miner waits instead of walking
-			-- to an empty rock.
-			local okAvail, avail = pcall(QuestGuide.OreAvailable, n.i)
-			if not okAvail or not avail then
 				continue
 			end
 			local pos = Vector3.new(tonumber(n.x) or 0, tonumber(n.y) or myPos.Y, tonumber(n.z) or 0)
@@ -2293,17 +3232,22 @@ local function findNearestOreSpotFallback(myPos: Vector3, desiredZone: string?, 
 	return bestPos, bestName
 end
 
--- Forward UI updaters & state togglers (UI table is declared above for early listeners)
+-- Forward UI updaters & state togglers
+local UI: { [string]: any } = {}
 local refreshButtons: () -> ()
 local rebuildEnemyDropdown: () -> ()
 local setAutoFarm: (boolean) -> ()
 local setAutoMine: (boolean) -> ()
-local applyAutoRunQueue: () -> ()
 
 setActionStatus = function(text: string)
 	Timers.actionStatus = text
-	if UI.homeTargetStatus then
-		UI.homeTargetStatus.Text = text
+	local lbl = UI.homeTargetStatus
+	if lbl then
+		-- The auto-run/teleport thread can lack Plugin capability for CoreGui writes;
+		-- never let a status-label update kill the Auto Battle loop.
+		pcall(function()
+			lbl.Text = text
+		end)
 	end
 end
 
@@ -2323,7 +3267,6 @@ local function bindTargetHp(target: Model?)
 					counted = true
 					killCount += 1
 					local tName = getMonsterDisplayName(target)
-					enemyKillCount[tName] = (enemyKillCount[tName] or 0) + 1
 					local info = knownEnemyMap[tName]
 					if info and info.Boss then
 						bossDeadUntil[tName] = os.clock() + (info.Respawn or 900)
@@ -2361,8 +3304,8 @@ local function rebuildEnemyListFromMap()
 end
 
 local function seedKnownEnemies()
-	if RM.GetMonsterIndex and RM.GetMonsterIndex:IsA("RemoteFunction") then
-		local ok, res = pcall(RM.GetMonsterIndex.InvokeServer, RM.GetMonsterIndex)
+	if GetMonsterIndexRF and GetMonsterIndexRF:IsA("RemoteFunction") then
+		local ok, res = pcall(GetMonsterIndexRF.InvokeServer, GetMonsterIndexRF)
 		if ok and type(res) == "table" and type(res.towns) == "table" then
 			table.clear(knownEnemyMap)
 			for _, town in ipairs(res.towns) do
@@ -2649,15 +3592,6 @@ do
 	headerLine.BorderSizePixel = 0
 	headerLine.Parent = header
 
-	local headerDiamond = Instance.new("Frame")
-	headerDiamond.Size = UDim2.fromOffset(7, 7)
-	headerDiamond.Position = UDim2.new(0, 176, 1, -4)
-	headerDiamond.AnchorPoint = Vector2.new(0, 0.5)
-	headerDiamond.Rotation = 45
-	headerDiamond.BackgroundColor3 = COLORS.Accent
-	headerDiamond.BorderSizePixel = 0
-	headerDiamond.Parent = header
-
 	local logoBadge = Instance.new("Frame")
 	logoBadge.Size = UDim2.fromOffset(34, 34)
 	logoBadge.Position = UDim2.fromOffset(14, 12)
@@ -2894,15 +3828,6 @@ do
 	sidebarDivider.BackgroundTransparency = 0.65
 	sidebarDivider.BorderSizePixel = 0
 	sidebarDivider.Parent = sidebar
-
-	local dividerDiamond = Instance.new("Frame")
-	dividerDiamond.Size = UDim2.fromOffset(7, 7)
-	dividerDiamond.Position = UDim2.new(1, 3, 0, 8)
-	dividerDiamond.AnchorPoint = Vector2.new(0.5, 0.5)
-	dividerDiamond.Rotation = 45
-	dividerDiamond.BackgroundColor3 = COLORS.Accent
-	dividerDiamond.BorderSizePixel = 0
-	dividerDiamond.Parent = sidebar
 
 	local sideLayout = Instance.new("UIListLayout")
 	sideLayout.Padding = UDim.new(0, 8)
@@ -3599,8 +4524,131 @@ local function makeSearchDropdown(parent: Instance, order: number, labelText: st
 	}
 end
 
+-- Optional skill buttons: per-key chips for Auto Skills. State stays on Timers
+-- (no new top-level locals); rebuilt from skillBarMap whenever the bar changes.
+Timers.refreshSkillButtons = function()
+	local refs = Timers.skillButtonChips
+	if type(refs) ~= "table" then
+		return
+	end
+	for _, key in ipairs(SKILL_KEYS) do
+		local r = refs[key]
+		if r then
+			local enabled = Timers.skillButtons[key] ~= false
+			local skillId = skillBarMap[key]
+			r.key.TextColor3 = enabled and COLORS.Text or COLORS.Muted
+			r.skill.Text = skillId and tostring(skillId) or "--"
+			r.skill.TextColor3 = (enabled and skillId) and COLORS.Text or COLORS.Muted
+			r.btn.BackgroundColor3 = enabled and COLORS.Accent or COLORS.Input
+			r.stroke.Color = enabled and COLORS.Accent or COLORS.Stroke
+			r.stroke.Transparency = enabled and 0 or 0.45
+		end
+	end
+end
+
+Timers.makeSkillButtonsRow = function(parent: Instance, order: number)
+	local row = Instance.new("Frame")
+	row.LayoutOrder = order
+	row.Size = UDim2.new(1, 0, 0, 94)
+	row.BackgroundColor3 = COLORS.Card
+	row.BorderSizePixel = 0
+	row.Parent = parent
+	addCorner(row, 8)
+	local rowStroke = addStroke(row, COLORS.Stroke, 1)
+	rowStroke.Transparency = 0.45
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -24, 0, 16)
+	title.Position = UDim2.fromOffset(12, 8)
+	title.BackgroundTransparency = 1
+	title.Font = Enum.Font.GothamSemibold
+	title.Text = "Skill Buttons (Optional)"
+	title.TextSize = 12
+	title.TextColor3 = COLORS.Text
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.TextYAlignment = Enum.TextYAlignment.Center
+	title.Parent = row
+
+	local hint = Instance.new("TextLabel")
+	hint.Size = UDim2.new(1, -24, 0, 14)
+	hint.Position = UDim2.fromOffset(12, 25)
+	hint.BackgroundTransparency = 1
+	hint.Font = Enum.Font.Gotham
+	hint.Text = "Enable only the keys Auto Skills can press"
+	hint.TextSize = 10
+	hint.TextColor3 = COLORS.Muted
+	hint.TextXAlignment = Enum.TextXAlignment.Left
+	hint.TextYAlignment = Enum.TextYAlignment.Center
+	hint.TextTruncate = Enum.TextTruncate.AtEnd
+	hint.Parent = row
+
+	local chips = Instance.new("Frame")
+	chips.Size = UDim2.new(1, -24, 0, 38)
+	chips.Position = UDim2.fromOffset(12, 46)
+	chips.BackgroundTransparency = 1
+	chips.Parent = row
+	local chipsLayout = Instance.new("UIListLayout")
+	chipsLayout.FillDirection = Enum.FillDirection.Horizontal
+	chipsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	chipsLayout.Padding = UDim.new(0, 6)
+	chipsLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+	chipsLayout.Parent = chips
+
+	local refs = {}
+	Timers.skillButtonChips = refs
+	for i, key in ipairs(SKILL_KEYS) do
+		local btn = Instance.new("TextButton")
+		btn.LayoutOrder = i
+		btn.Size = UDim2.new(0.25, -5, 1, 0)
+		btn.BackgroundColor3 = COLORS.Input
+		btn.BorderSizePixel = 0
+		btn.Text = ""
+		btn.AutoButtonColor = true
+		btn.Parent = chips
+		addCorner(btn, 6)
+		local stroke = addStroke(btn, COLORS.Stroke, 1)
+
+		local keyLbl = Instance.new("TextLabel")
+		keyLbl.Size = UDim2.new(1, -8, 0, 16)
+		keyLbl.Position = UDim2.fromOffset(4, 2)
+		keyLbl.BackgroundTransparency = 1
+		keyLbl.Font = Enum.Font.GothamBold
+		keyLbl.Text = key
+		keyLbl.TextSize = 12
+		keyLbl.TextColor3 = COLORS.Text
+		keyLbl.TextXAlignment = Enum.TextXAlignment.Center
+		keyLbl.TextYAlignment = Enum.TextYAlignment.Center
+		keyLbl.Parent = btn
+
+		local skillLbl = Instance.new("TextLabel")
+		skillLbl.Size = UDim2.new(1, -8, 0, 12)
+		skillLbl.Position = UDim2.fromOffset(4, 20)
+		skillLbl.BackgroundTransparency = 1
+		skillLbl.Font = Enum.Font.Gotham
+		skillLbl.Text = "--"
+		skillLbl.TextSize = 8
+		skillLbl.TextColor3 = COLORS.Muted
+		skillLbl.TextXAlignment = Enum.TextXAlignment.Center
+		skillLbl.TextYAlignment = Enum.TextYAlignment.Center
+		skillLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		skillLbl.Parent = btn
+
+		refs[key] = { btn = btn, key = keyLbl, skill = skillLbl, stroke = stroke }
+		track(btn.Activated:Connect(function()
+			Timers.skillButtons[key] = not (Timers.skillButtons[key] ~= false)
+			if Timers.refreshSkillButtons then
+				Timers.refreshSkillButtons()
+			end
+			saveConfig(false)
+		end))
+	end
+	if Timers.refreshSkillButtons then
+		Timers.refreshSkillButtons()
+	end
+end
+
 -- Build Sidebar & Pages
-local homePage, farmPage, minePage, potPage, craftPage, otherPage, settingsPage
+local homePage, farmPage, minePage, potPage, craftPage, otherPage, shopPage, settingsPage
 do
 	homePage = createTab(1, "Home", "Home", "Live overview of your Runegard session")
 	do
@@ -3615,11 +4663,15 @@ do
 			pageLayouts[homePage] = nil
 		end
 	end
-	farmPage = createTab(3, "Auto Farm", "Auto Farm", "Walk or Tween combat farming")
+	farmPage = createTab(3, "Auto Battle", "Auto Battle", "Walk or Tween combat fighting")
 	minePage = createTab(4, "Auto Mine", "Auto Mine", "Automated ore gathering")
 	craftPage = createTab(5, "Auto Craft", "Auto Craft", "Craft best affordable gear at a forge")
 	potPage = createTab(6, "Potions", "Potions", "Automatic HP & SP recovery")
-	otherPage = createTab(7, "Others", "Others", "Auto Respawn, Sprint, Equipment & Gifts")
+	shopPage = createTab(7, "Shop", "Shop", "Buy and sell selected items from anywhere")
+	if pageLayouts[shopPage] then
+		pageLayouts[shopPage].fullMode = true
+	end
+	otherPage = createTab(8, "Others", "Others", "Auto Respawn, Sprint, Equipment & Gifts")
 	settingsPage = createTab(9, "Settings", "Settings", "Anti-AFK, Auto Reconnect & Config")
 	if pageLayouts[settingsPage] then
 		pageLayouts[settingsPage].fullMode = true
@@ -4119,12 +5171,14 @@ Timers.makeModeDropdown = function(parent: Instance, order: number, labelText: s
 	return { Refresh = updateVisuals }
 end
 
--- 2. Auto Farm Page
+-- 2. Auto Battle Page
 local farmMoveBtn, farmSpeedBox, enemyDropdown
 do
-	local farmControlCard = makeCard(farmPage, 1, "Combat Farm")
-	switches.farm = makeToggleRow(farmControlCard, 1, "Enable Auto Farm", function()
-		setAutoFarm(not autoFarm)
+	local farmControlCard = makeCard(farmPage, 1, "Auto Battle")
+	switches.farm = makeToggleRow(farmControlCard, 1, "Enable Auto Battle", function()
+		if setAutoFarm then
+			setAutoFarm(not autoFarm)
+		end
 	end)
 	farmMoveBtn = Timers.makeModeDropdown(farmControlCard, 2, "Move Mode", function()
 		return farmMoveModeIndex
@@ -4142,17 +5196,15 @@ do
 		refreshButtons()
 	end)
 	switches.farmSpeedHint = farmControlCard:FindFirstChild("SpeedHint")
-	switches.skills = makeToggleRow(farmControlCard, 5, "Auto Skills (Z / X / C / V)", function()
-		autoSkills = not autoSkills
+	switches.hopBoss = makeToggleRow(farmControlCard, 4, "Auto Hop When Boss Dead", function()
+		autoHopDeadBoss = not autoHopDeadBoss
 		refreshButtons()
-		saveConfig(false)
-	end)
+		saveConfig(true)
+	end, "Use Servers list to switch server when selected boss is dead")
+	Timers.makeSkillButtonsRow(farmControlCard, 5)
 
 	local enemyCard = makeCard(farmPage, 2, "Target Enemies (Multi-Select)")
 	enemyDropdown = makeSearchDropdown(enemyCard, 1, "Targets", "Any (Nearest)", selectedEnemies, function()
-		-- New selection = fresh even split: stale per-mob tallies would make the
-		-- farm grind one mob for a long run before the counts levelled out.
-		table.clear(enemyKillCount)
 		if autoFarm then
 			bindTargetHp(nil)
 		end
@@ -4175,7 +5227,9 @@ local mineMoveBtn, mineSpeedBox, oreDropdown
 do
 	local mineControlCard = makeCard(minePage, 1, "Mining Farm")
 	switches.mine = makeToggleRow(mineControlCard, 1, "Enable Auto Mine", function()
-		setAutoMine(not autoMine)
+		if setAutoMine then
+			setAutoMine(not autoMine)
+		end
 	end)
 	mineMoveBtn = Timers.makeModeDropdown(mineControlCard, 2, "Move Mode", function()
 		return mineMoveModeIndex
@@ -4196,7 +5250,6 @@ do
 
 	local oreCard = makeCard(minePage, 2, "Target Ores (Multi-Select)")
 	oreDropdown = makeSearchDropdown(oreCard, 1, "Ores", "Any (Mineable)", selectedOres, function()
-		Timers.actionStatus = ""
 		updateStatsUI()
 	end)
 	local oreItems = {}
@@ -4465,7 +5518,7 @@ do
 		return {
 			autoFarm = autoFarm,
 			autoMine = autoMine,
-			autoSkills = autoSkills,
+			skillButtons = Timers.PF.copySet(Timers.skillButtons),
 			autoHpPot = autoHpPot,
 			autoSpPot = autoSpPot,
 			hpThresholdPct = hpThresholdPct,
@@ -4497,7 +5550,12 @@ do
 		if autoMine and p.autoMine ~= true then
 			setAutoMine(false)
 		end
-		if type(p.autoSkills) == "boolean" then autoSkills = p.autoSkills end
+		if type(p.skillButtons) == "table" then
+			Timers.PF.copyInto(Timers.skillButtons, p.skillButtons)
+			for _, k in ipairs(SKILL_KEYS) do
+				Timers.skillButtons[k] = Timers.skillButtons[k] == true
+			end
+		end
 		if type(p.autoHpPot) == "boolean" then autoHpPot = p.autoHpPot end
 		if type(p.autoSpPot) == "boolean" then autoSpPot = p.autoSpPot end
 		if type(p.hpThresholdPct) == "number" then hpThresholdPct = clampThresholdPct(p.hpThresholdPct) end
@@ -4919,14 +5977,957 @@ do
 	Timers.PF.rebuildRows()
 end
 
+-- 7. Shop Page
+do
+	local shopUI = {
+		buyRows = {},
+		sellRows = {},
+		sellRowOrder = {},
+		sellSignature = "",
+		tabBtns = {},
+		travelBtns = {},
+	}
+	Timers.shopUI = shopUI
+
+	local buyCard = makeCard(shopPage, 3, "Buy Items")
+	local sellCard = makeCard(shopPage, 4, "Sell Items")
+	local activityCard = makeCard(shopPage, 5, "Shop Activity")
+
+	local function makeFlatBtn(parent, text, width, height, onClick)
+		local btn = Instance.new("TextButton")
+		btn.BackgroundColor3 = COLORS.Card
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.GothamSemibold
+		btn.Text = text
+		btn.TextSize = 10
+		btn.TextColor3 = COLORS.Text
+		btn.AutoButtonColor = true
+		btn.TextTruncate = Enum.TextTruncate.AtEnd
+		btn.Size = UDim2.fromOffset(width, height)
+		btn.Parent = parent
+		addCorner(btn, 6)
+		local stroke = addStroke(btn, COLORS.Stroke, 1)
+		stroke.Transparency = 0.45
+		track(btn.Activated:Connect(onClick))
+		return btn, stroke
+	end
+
+	local function makeQtyStepper(parent, height)
+		local label = Instance.new("TextLabel")
+		label.BackgroundTransparency = 1
+		label.Position = UDim2.fromOffset(0, 0)
+		label.Size = UDim2.fromOffset(30, height)
+		label.Font = Enum.Font.Gotham
+		label.Text = "Qty"
+		label.TextSize = 10
+		label.TextColor3 = COLORS.Muted
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.TextYAlignment = Enum.TextYAlignment.Center
+		label.Parent = parent
+
+		local function stepBtn(text, bx)
+			local b = Instance.new("TextButton")
+			b.Position = UDim2.fromOffset(bx, 0)
+			b.Size = UDim2.fromOffset(30, height)
+			b.BackgroundColor3 = COLORS.Card
+			b.BorderSizePixel = 0
+			b.Font = Enum.Font.GothamBold
+			b.Text = text
+			b.TextSize = 14
+			b.TextColor3 = COLORS.Text
+			b.AutoButtonColor = true
+			b.Parent = parent
+			addCorner(b, 6)
+			addStroke(b, COLORS.Stroke, 1).Transparency = 0.45
+			return b
+		end
+		local minus = stepBtn("-", 32)
+		local value = Instance.new("TextLabel")
+		value.Position = UDim2.fromOffset(64, 0)
+		value.Size = UDim2.fromOffset(40, height)
+		value.BackgroundColor3 = COLORS.Input
+		value.BorderSizePixel = 0
+		value.Font = Enum.Font.GothamBold
+		value.Text = "1"
+		value.TextSize = 11
+		value.TextColor3 = COLORS.Text
+		value.Parent = parent
+		addCorner(value, 6)
+		local plus = stepBtn("+", 106)
+		return { minus = minus, value = value, plus = plus }
+	end
+
+	local function makeTableHeader(parent, order, firstText, midText, lastText)
+		local head = Instance.new("Frame")
+		head.LayoutOrder = order
+		head.Size = UDim2.new(1, 0, 0, 14)
+		head.BackgroundTransparency = 1
+		head.Parent = parent
+		local function lbl(text, pos, size, align)
+			local t = Instance.new("TextLabel")
+			t.BackgroundTransparency = 1
+			t.Position = pos
+			t.Size = size
+			t.Font = Enum.Font.GothamBold
+			t.Text = text
+			t.TextSize = 9
+			t.TextColor3 = COLORS.Muted
+			t.TextXAlignment = align
+			t.TextYAlignment = Enum.TextYAlignment.Center
+			t.Parent = head
+		end
+		lbl(firstText, UDim2.fromOffset(18, 0), UDim2.new(midText ~= "" and 0.55 or 0.78, -18, 1, 0), Enum.TextXAlignment.Left)
+		if midText ~= "" then
+			lbl(midText, UDim2.new(0.55, 0, 0, 0), UDim2.new(0.21, 0, 1, 0), Enum.TextXAlignment.Right)
+		end
+		lbl(lastText, UDim2.new(0.78, 0, 0, 0), UDim2.new(0.22, -8, 1, 0), Enum.TextXAlignment.Right)
+		return head
+	end
+
+	local function makeTableScroll(parent, order, height)
+		local scroll = Instance.new("ScrollingFrame")
+		scroll.LayoutOrder = order
+		scroll.Size = UDim2.new(1, 0, 0, height)
+		scroll.BackgroundColor3 = COLORS.Input
+		scroll.BorderSizePixel = 0
+		scroll.ScrollBarThickness = 3
+		scroll.ScrollBarImageColor3 = COLORS.Accent
+		scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+		scroll.ClipsDescendants = true
+		scroll.Parent = parent
+		addCorner(scroll, 8)
+		addStroke(scroll, COLORS.Stroke, 1).Transparency = 0.45
+		local pad = Instance.new("UIPadding")
+		pad.PaddingTop = UDim.new(0, 4)
+		pad.PaddingBottom = UDim.new(0, 4)
+		pad.PaddingLeft = UDim.new(0, 4)
+		pad.PaddingRight = UDim.new(0, 4)
+		pad.Parent = scroll
+		local layout = Instance.new("UIListLayout")
+		layout.Padding = UDim.new(0, 2)
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = scroll
+		return scroll
+	end
+
+	local function makeItemRow(scroll, order)
+		local row = Instance.new("TextButton")
+		row.LayoutOrder = order
+		row.Size = UDim2.new(1, 0, 0, 38)
+		row.BackgroundColor3 = COLORS.Card
+		row.BorderSizePixel = 0
+		row.Text = ""
+		row.AutoButtonColor = false
+		row.Parent = scroll
+		addCorner(row, 6)
+		local stroke = addStroke(row, COLORS.Stroke, 1)
+		stroke.Transparency = 0.45
+
+		local bar = Instance.new("Frame")
+		bar.AnchorPoint = Vector2.new(0, 0.5)
+		bar.Position = UDim2.new(0, 5, 0.5, 0)
+		bar.Size = UDim2.new(0, 3, 1, -14)
+		bar.BackgroundColor3 = COLORS.Accent
+		bar.BorderSizePixel = 0
+		bar.Visible = false
+		bar.Parent = row
+		addCorner(bar, 2)
+
+		local nameLbl = Instance.new("TextLabel")
+		nameLbl.Position = UDim2.fromOffset(16, 2)
+		nameLbl.Size = UDim2.new(0.55, -20, 0, 17)
+		nameLbl.BackgroundTransparency = 1
+		nameLbl.Font = Enum.Font.GothamSemibold
+		nameLbl.TextSize = 11
+		nameLbl.TextColor3 = COLORS.Text
+		nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+		nameLbl.TextYAlignment = Enum.TextYAlignment.Center
+		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		nameLbl.Parent = row
+
+		local subLbl = Instance.new("TextLabel")
+		subLbl.Position = UDim2.fromOffset(16, 20)
+		subLbl.Size = UDim2.new(0.55, -20, 0, 14)
+		subLbl.BackgroundTransparency = 1
+		subLbl.Font = Enum.Font.Gotham
+		subLbl.Text = ""
+		subLbl.TextSize = 9
+		subLbl.TextColor3 = COLORS.Muted
+		subLbl.TextXAlignment = Enum.TextXAlignment.Left
+		subLbl.TextYAlignment = Enum.TextYAlignment.Center
+		subLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		subLbl.Parent = row
+
+		local priceLbl = Instance.new("TextLabel")
+		priceLbl.Position = UDim2.new(0.55, 0, 0, 0)
+		priceLbl.Size = UDim2.new(0.21, 0, 1, 0)
+		priceLbl.BackgroundTransparency = 1
+		priceLbl.Font = Enum.Font.GothamSemibold
+		priceLbl.TextSize = 10
+		priceLbl.TextColor3 = COLORS.Text
+		priceLbl.TextXAlignment = Enum.TextXAlignment.Right
+		priceLbl.TextYAlignment = Enum.TextYAlignment.Center
+		priceLbl.Parent = row
+
+		local ownedLbl = Instance.new("TextLabel")
+		ownedLbl.Position = UDim2.new(0.78, 0, 0, 0)
+		ownedLbl.Size = UDim2.new(0.22, -8, 1, 0)
+		ownedLbl.BackgroundTransparency = 1
+		ownedLbl.Font = Enum.Font.Gotham
+		ownedLbl.TextSize = 10
+		ownedLbl.TextColor3 = COLORS.Muted
+		ownedLbl.TextXAlignment = Enum.TextXAlignment.Right
+		ownedLbl.TextYAlignment = Enum.TextYAlignment.Center
+		ownedLbl.TextTruncate = Enum.TextTruncate.AtEnd
+		ownedLbl.Parent = row
+
+		return { btn = row, stroke = stroke, bar = bar, name = nameLbl, sub = subLbl, price = priceLbl, owned = ownedLbl }
+	end
+
+	local function makeStatusLabel(parent, order)
+		local lbl = Instance.new("TextLabel")
+		lbl.LayoutOrder = order
+		lbl.Size = UDim2.new(1, 0, 0, 24)
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.Gotham
+		lbl.Text = ""
+		lbl.TextSize = 10
+		lbl.TextColor3 = COLORS.Muted
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextYAlignment = Enum.TextYAlignment.Top
+		lbl.TextWrapped = true
+		lbl.Parent = parent
+		return lbl
+	end
+
+	-- Buy card controls
+	local tabsRow = Instance.new("Frame")
+	tabsRow.LayoutOrder = 1
+	tabsRow.Size = UDim2.new(1, 0, 0, 34)
+	tabsRow.BackgroundTransparency = 1
+	tabsRow.Parent = buyCard
+
+	for i, key in ipairs(ShopSys.ShopKeys) do
+		local btn = Instance.new("TextButton")
+		btn.BackgroundColor3 = COLORS.Card
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.GothamSemibold
+		btn.Text = ShopSys.ShopNames[key] or key
+		btn.TextSize = 11
+		btn.TextColor3 = COLORS.Muted
+		btn.TextTruncate = Enum.TextTruncate.AtEnd
+		btn.AutoButtonColor = true
+		btn.Size = UDim2.new(1 / 3, -4, 1, 0)
+		btn.Position = UDim2.new((i - 1) / 3, (i - 1) * 2, 0, 0)
+		btn.Parent = tabsRow
+		addCorner(btn, 6)
+		local stroke = addStroke(btn, COLORS.Stroke, 1)
+		stroke.Transparency = 0.45
+		shopUI.tabBtns[key] = { btn = btn, stroke = stroke }
+		track(btn.Activated:Connect(function()
+			if ShopSys.busy or ShopSys.shopKey == key then
+				return
+			end
+			ShopSys.shopKey = key
+			if ShopSys.shopAllUnique(key) then
+				ShopSys.buyQty = 1
+			end
+			table.clear(ShopSys.buySelected)
+			if ShopSys.rebuildBuy then
+				ShopSys.rebuildBuy()
+			end
+		end))
+	end
+
+	local buyMeta = Instance.new("TextLabel")
+	buyMeta.LayoutOrder = 2
+	buyMeta.Size = UDim2.new(1, 0, 0, 16)
+	buyMeta.BackgroundTransparency = 1
+	buyMeta.Font = Enum.Font.Gotham
+	buyMeta.Text = ""
+	buyMeta.TextSize = 10
+	buyMeta.TextColor3 = COLORS.Muted
+	buyMeta.TextXAlignment = Enum.TextXAlignment.Left
+	buyMeta.TextYAlignment = Enum.TextYAlignment.Center
+	buyMeta.TextTruncate = Enum.TextTruncate.AtEnd
+	buyMeta.Parent = buyCard
+	shopUI.buyMeta = buyMeta
+
+	local buyCtrl = Instance.new("Frame")
+	buyCtrl.LayoutOrder = 3
+	buyCtrl.Size = UDim2.new(1, 0, 0, 34)
+	buyCtrl.BackgroundTransparency = 1
+	buyCtrl.Parent = buyCard
+	shopUI.buyQty = makeQtyStepper(buyCtrl, 34)
+	track(shopUI.buyQty.minus.Activated:Connect(function()
+		if ShopSys.busy or ShopSys.shopAllUnique(ShopSys.shopKey) then
+			return
+		end
+		ShopSys.buyQty = math.max(1, (tonumber(ShopSys.buyQty) or 1) - 1)
+		if ShopSys.refreshBuyVisuals then
+			ShopSys.refreshBuyVisuals()
+		end
+	end))
+	track(shopUI.buyQty.plus.Activated:Connect(function()
+		if ShopSys.busy or ShopSys.shopAllUnique(ShopSys.shopKey) then
+			return
+		end
+		ShopSys.buyQty = math.min(999, (tonumber(ShopSys.buyQty) or 1) + 1)
+		if ShopSys.refreshBuyVisuals then
+			ShopSys.refreshBuyVisuals()
+		end
+	end))
+	shopUI.buyAllBtn = makeFlatBtn(buyCtrl, "All", 50, 34, function()
+		if ShopSys.busy then
+			return
+		end
+		for _, entry in ipairs(ShopSys.getStock(ShopSys.shopKey)) do
+			ShopSys.buySelected[tostring(entry.Item)] = true
+		end
+		if ShopSys.refreshBuyVisuals then
+			ShopSys.refreshBuyVisuals()
+		end
+	end)
+	shopUI.buyAllBtn.Position = UDim2.new(1, -108, 0, 0)
+	shopUI.buyClearBtn = makeFlatBtn(buyCtrl, "Clear", 50, 34, function()
+		if ShopSys.busy then
+			return
+		end
+		table.clear(ShopSys.buySelected)
+		if ShopSys.refreshBuyVisuals then
+			ShopSys.refreshBuyVisuals()
+		end
+	end)
+	shopUI.buyClearBtn.Position = UDim2.new(1, -54, 0, 0)
+
+	makeTableHeader(buyCard, 4, "ITEM", "PRICE", "OWNED")
+	local buyScroll = makeTableScroll(buyCard, 5, 224)
+	shopUI.buyScroll = buyScroll
+
+	local buyFoot = Instance.new("Frame")
+	buyFoot.LayoutOrder = 6
+	buyFoot.Size = UDim2.new(1, 0, 0, 38)
+	buyFoot.BackgroundTransparency = 1
+	buyFoot.Parent = buyCard
+
+	local buyTotalLbl = Instance.new("TextLabel")
+	buyTotalLbl.Position = UDim2.fromOffset(0, 0)
+	buyTotalLbl.Size = UDim2.new(0.34, 0, 1, 0)
+	buyTotalLbl.BackgroundTransparency = 1
+	buyTotalLbl.Font = Enum.Font.GothamBold
+	buyTotalLbl.Text = "Total 0 R"
+	buyTotalLbl.TextSize = 11
+	buyTotalLbl.TextColor3 = COLORS.Text
+	buyTotalLbl.TextXAlignment = Enum.TextXAlignment.Left
+	buyTotalLbl.TextYAlignment = Enum.TextYAlignment.Center
+	buyTotalLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	buyTotalLbl.Parent = buyFoot
+	shopUI.buyTotalLbl = buyTotalLbl
+
+	local buyActionBtn = Instance.new("TextButton")
+	buyActionBtn.Position = UDim2.new(0.36, 0, 0, 0)
+	buyActionBtn.Size = UDim2.new(0.64, 0, 1, 0)
+	buyActionBtn.BackgroundColor3 = COLORS.Control
+	buyActionBtn.BorderSizePixel = 0
+	buyActionBtn.Font = Enum.Font.GothamBold
+	buyActionBtn.Text = "Buy Selected"
+	buyActionBtn.TextSize = 12
+	buyActionBtn.TextColor3 = COLORS.Muted
+	buyActionBtn.AutoButtonColor = true
+	buyActionBtn.Parent = buyFoot
+	addCorner(buyActionBtn, 8)
+	local buyActionStroke = addStroke(buyActionBtn, COLORS.Stroke, 1)
+	buyActionStroke.Transparency = 0.45
+	track(buyActionBtn.Activated:Connect(function()
+		if ShopSys.busy then
+			return
+		end
+		ShopSys.run("buy")
+	end))
+	shopUI.buyActionBtn = buyActionBtn
+	shopUI.buyActionStroke = buyActionStroke
+
+	shopUI.buyStatusLbl = makeStatusLabel(buyCard, 7)
+
+	-- Sell card controls
+	local sellCtrl = Instance.new("Frame")
+	sellCtrl.LayoutOrder = 1
+	sellCtrl.Size = UDim2.new(1, 0, 0, 34)
+	sellCtrl.BackgroundTransparency = 1
+	sellCtrl.Parent = sellCard
+	shopUI.sellQty = makeQtyStepper(sellCtrl, 34)
+	track(shopUI.sellQty.minus.Activated:Connect(function()
+		if ShopSys.busy or ShopSys.sellFull then
+			return
+		end
+		ShopSys.sellQty = math.max(1, (tonumber(ShopSys.sellQty) or 1) - 1)
+		if ShopSys.refreshSellVisuals then
+			ShopSys.refreshSellVisuals()
+		end
+	end))
+	track(shopUI.sellQty.plus.Activated:Connect(function()
+		if ShopSys.busy or ShopSys.sellFull then
+			return
+		end
+		ShopSys.sellQty = math.min(999, (tonumber(ShopSys.sellQty) or 1) + 1)
+		if ShopSys.refreshSellVisuals then
+			ShopSys.refreshSellVisuals()
+		end
+	end))
+	local sellFullBtn = Instance.new("TextButton")
+	sellFullBtn.Position = UDim2.new(1, -132, 0, 0)
+	sellFullBtn.Size = UDim2.fromOffset(132, 34)
+	sellFullBtn.BackgroundColor3 = COLORS.Card
+	sellFullBtn.BorderSizePixel = 0
+	sellFullBtn.Font = Enum.Font.GothamSemibold
+	sellFullBtn.Text = "Full Stacks: OFF"
+	sellFullBtn.TextSize = 10
+	sellFullBtn.TextColor3 = COLORS.Muted
+	sellFullBtn.TextTruncate = Enum.TextTruncate.AtEnd
+	sellFullBtn.AutoButtonColor = true
+	sellFullBtn.Parent = sellCtrl
+	addCorner(sellFullBtn, 6)
+	local sellFullStroke = addStroke(sellFullBtn, COLORS.Stroke, 1)
+	sellFullStroke.Transparency = 0.45
+	track(sellFullBtn.Activated:Connect(function()
+		if ShopSys.busy then
+			return
+		end
+		ShopSys.sellFull = not ShopSys.sellFull
+		if ShopSys.sellFull then
+			ShopSys.setStatus("Full Stacks ON: full stacks sell unless marked Keep.", "info")
+		else
+			ShopSys.setStatus("Full Stacks OFF: select items to sell.", "info")
+		end
+		if ShopSys.refreshSellVisuals then
+			ShopSys.refreshSellVisuals()
+		end
+	end))
+	shopUI.sellFullBtn = sellFullBtn
+	shopUI.sellFullStroke = sellFullStroke
+
+	makeTableHeader(sellCard, 2, "ITEM", "", "OWNED")
+	local sellScroll = makeTableScroll(sellCard, 3, 220)
+	shopUI.sellScroll = sellScroll
+
+	local sellFoot = Instance.new("Frame")
+	sellFoot.LayoutOrder = 4
+	sellFoot.Size = UDim2.new(1, 0, 0, 38)
+	sellFoot.BackgroundTransparency = 1
+	sellFoot.Parent = sellCard
+
+	local sellTotalLbl = Instance.new("TextLabel")
+	sellTotalLbl.Position = UDim2.fromOffset(0, 0)
+	sellTotalLbl.Size = UDim2.new(1, -226, 1, 0)
+	sellTotalLbl.BackgroundTransparency = 1
+	sellTotalLbl.Font = Enum.Font.GothamBold
+	sellTotalLbl.Text = "Selling all full stacks"
+	sellTotalLbl.TextSize = 10
+	sellTotalLbl.TextColor3 = COLORS.Text
+	sellTotalLbl.TextXAlignment = Enum.TextXAlignment.Left
+	sellTotalLbl.TextYAlignment = Enum.TextYAlignment.Center
+	sellTotalLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	sellTotalLbl.Parent = sellFoot
+	shopUI.sellTotalLbl = sellTotalLbl
+
+	shopUI.sellAllBtn = makeFlatBtn(sellFoot, "All", 42, 38, function()
+		if ShopSys.busy or ShopSys.sellFull then
+			return
+		end
+		for _, s in ipairs(ShopSys.getSellables()) do
+			ShopSys.sellSelected[s.id] = true
+		end
+		if ShopSys.refreshSellVisuals then
+			ShopSys.refreshSellVisuals()
+		end
+	end)
+	shopUI.sellAllBtn.Position = UDim2.new(1, -218, 0, 0)
+	shopUI.sellClearBtn = makeFlatBtn(sellFoot, "Clear", 48, 38, function()
+		if ShopSys.busy then
+			return
+		end
+		if ShopSys.sellFull then
+			table.clear(ShopSys.sellKeep)
+		else
+			table.clear(ShopSys.sellSelected)
+		end
+		if ShopSys.refreshSellVisuals then
+			ShopSys.refreshSellVisuals()
+		end
+	end)
+	shopUI.sellClearBtn.Position = UDim2.new(1, -172, 0, 0)
+
+	local sellActionBtn = Instance.new("TextButton")
+	sellActionBtn.Position = UDim2.new(1, -120, 0, 0)
+	sellActionBtn.Size = UDim2.fromOffset(116, 38)
+	sellActionBtn.BackgroundColor3 = COLORS.Control
+	sellActionBtn.BorderSizePixel = 0
+	sellActionBtn.Font = Enum.Font.GothamBold
+	sellActionBtn.Text = "Sell Selected"
+	sellActionBtn.TextSize = 11
+	sellActionBtn.TextColor3 = COLORS.Muted
+	sellActionBtn.TextTruncate = Enum.TextTruncate.AtEnd
+	sellActionBtn.AutoButtonColor = true
+	sellActionBtn.Parent = sellFoot
+	addCorner(sellActionBtn, 8)
+	local sellActionStroke = addStroke(sellActionBtn, COLORS.Stroke, 1)
+	sellActionStroke.Transparency = 0.45
+	track(sellActionBtn.Activated:Connect(function()
+		if ShopSys.busy then
+			return
+		end
+		ShopSys.run("sell")
+	end))
+	shopUI.sellActionBtn = sellActionBtn
+	shopUI.sellActionStroke = sellActionStroke
+
+	shopUI.sellStatusLbl = makeStatusLabel(sellCard, 5)
+
+	-- Activity card
+	local travelRow = Instance.new("Frame")
+	travelRow.LayoutOrder = 1
+	travelRow.Size = UDim2.new(1, 0, 0, 34)
+	travelRow.BackgroundTransparency = 1
+	travelRow.Parent = activityCard
+
+	local travelLbl = Instance.new("TextLabel")
+	travelLbl.Position = UDim2.fromOffset(0, 0)
+	travelLbl.Size = UDim2.fromOffset(44, 34)
+	travelLbl.BackgroundTransparency = 1
+	travelLbl.Font = Enum.Font.Gotham
+	travelLbl.Text = "Travel"
+	travelLbl.TextSize = 10
+	travelLbl.TextColor3 = COLORS.Muted
+	travelLbl.TextXAlignment = Enum.TextXAlignment.Left
+	travelLbl.TextYAlignment = Enum.TextYAlignment.Center
+	travelLbl.Parent = travelRow
+
+	local TRAVEL_ORDER = { "hop", "walk", "tween" }
+	shopUI.travelBtns = {}
+	for i, key in ipairs(TRAVEL_ORDER) do
+		local btn = Instance.new("TextButton")
+		btn.Position = UDim2.new((i - 1) / 3, 48 - (i - 1) * 15, 0, 0)
+		btn.Size = UDim2.new(1 / 3, -18, 1, 0)
+		btn.BackgroundColor3 = COLORS.Card
+		btn.BorderSizePixel = 0
+		btn.Font = Enum.Font.GothamSemibold
+		btn.Text = ShopSys.TravelModeLabels[key] or key
+		btn.TextSize = 10
+		btn.TextColor3 = COLORS.Muted
+		btn.TextTruncate = Enum.TextTruncate.AtEnd
+		btn.AutoButtonColor = true
+		btn.Parent = travelRow
+		addCorner(btn, 6)
+		local stroke = addStroke(btn, COLORS.Stroke, 1)
+		stroke.Transparency = 0.45
+		shopUI.travelBtns[key] = { btn = btn, stroke = stroke }
+		track(btn.Activated:Connect(function()
+			if ShopSys.busy or ShopSys.travelMode == key then
+				return
+			end
+			ShopSys.travelMode = key
+			saveConfig(false)
+			if shopUI.refreshTravelVisuals then
+				shopUI.refreshTravelVisuals()
+			end
+			if shopUI.refreshRouteLbl then
+				shopUI.refreshRouteLbl()
+			end
+		end))
+	end
+
+	local routeLbl = Instance.new("TextLabel")
+	routeLbl.LayoutOrder = 2
+	routeLbl.Size = UDim2.new(1, 0, 0, 0)
+	routeLbl.AutomaticSize = Enum.AutomaticSize.Y
+	routeLbl.BackgroundTransparency = 1
+	routeLbl.Font = Enum.Font.Gotham
+	routeLbl.Text = ""
+	routeLbl.TextSize = 10
+	routeLbl.TextColor3 = COLORS.Muted
+	routeLbl.TextWrapped = true
+	routeLbl.TextXAlignment = Enum.TextXAlignment.Left
+	routeLbl.TextYAlignment = Enum.TextYAlignment.Top
+	routeLbl.Parent = activityCard
+	shopUI.routeLbl = routeLbl
+
+	local logLbl = Instance.new("TextLabel")
+	logLbl.LayoutOrder = 3
+	logLbl.Size = UDim2.new(1, 0, 0, 0)
+	logLbl.AutomaticSize = Enum.AutomaticSize.Y
+	logLbl.BackgroundTransparency = 1
+	logLbl.Font = Enum.Font.Gotham
+	logLbl.Text = "No activity yet."
+	logLbl.TextSize = 10
+	logLbl.TextColor3 = COLORS.Text
+	logLbl.TextWrapped = true
+	logLbl.TextXAlignment = Enum.TextXAlignment.Left
+	logLbl.TextYAlignment = Enum.TextYAlignment.Top
+	logLbl.Parent = activityCard
+	shopUI.logLbl = logLbl
+
+	-- Refresh / rebuild routines
+	local function refreshBuyVisuals()
+		if unloaded then
+			return
+		end
+		local level = tonumber(LocalPlayer:GetAttribute("Level")) or 1
+		local allUnique = ShopSys.shopAllUnique(ShopSys.shopKey)
+		for id, r in pairs(shopUI.buyRows) do
+			local entry = r.entry
+			local selected = ShopSys.buySelected[id] == true
+			r.bar.Visible = selected
+			r.btn.BackgroundColor3 = selected and COLORS.RowSelected or COLORS.Card
+			r.stroke.Color = selected and COLORS.Accent or COLORS.Stroke
+			r.stroke.Transparency = selected and 0.15 or 0.45
+			r.owned.Text = "Owned " .. tostring(ShopSys.owned(id))
+			local req = tonumber(entry and entry.Level) or 0
+			local locked = req > 0 and level < req
+			r.name.TextColor3 = locked and COLORS.Muted or COLORS.Text
+			if locked then
+				r.sub.Text = "Requires Lv " .. tostring(req)
+				r.sub.TextColor3 = COLORS.Red
+			elseif ShopSys.isUnique(id) then
+				r.sub.Text = "Single item"
+				r.sub.TextColor3 = COLORS.Muted
+			else
+				r.sub.Text = ""
+			end
+			r.price.TextColor3 = locked and COLORS.Muted or COLORS.Text
+		end
+		shopUI.buyQty.value.Text = allUnique and "1" or tostring(ShopSys.buyQty)
+		local qtyColor = allUnique and COLORS.Muted or COLORS.Text
+		shopUI.buyQty.minus.TextColor3 = qtyColor
+		shopUI.buyQty.plus.TextColor3 = qtyColor
+		shopUI.buyQty.value.TextColor3 = qtyColor
+		local coins = tonumber(LocalPlayer:GetAttribute("Coins")) or 0
+		local total = ShopSys.buyTotal()
+		local selectedCount = 0
+		for id in pairs(ShopSys.buySelected) do
+			if shopUI.buyRows[id] then
+				selectedCount += 1
+			end
+		end
+		shopUI.buyTotalLbl.Text = string.format("Total %d R", total)
+		shopUI.buyTotalLbl.TextColor3 = (total > coins) and COLORS.Red or COLORS.Text
+		local active = selectedCount > 0 and not ShopSys.busy
+		shopUI.buyActionBtn.BackgroundColor3 = active and COLORS.Accent or COLORS.Control
+		shopUI.buyActionBtn.TextColor3 = active and COLORS.Text or COLORS.Muted
+		shopUI.buyActionStroke.Color = active and COLORS.Accent or COLORS.Stroke
+		shopUI.buyActionStroke.Transparency = active and 0.15 or 0.45
+		for key, ref in pairs(shopUI.tabBtns) do
+			local sel = ShopSys.shopKey == key
+			ref.btn.BackgroundColor3 = sel and COLORS.Accent or COLORS.Card
+			ref.btn.TextColor3 = sel and COLORS.Text or COLORS.Muted
+			ref.stroke.Color = sel and COLORS.Accent or COLORS.Stroke
+			ref.stroke.Transparency = sel and 0.15 or 0.45
+		end
+		local remoteTxt = LocalPlayer:GetAttribute("RemoteShopOwned") == true and "Remote pass" or "Auto-hop via Town portal"
+		shopUI.buyMeta.Text = string.format("Runes %d  |  Lv %d  |  %s", coins, level, remoteTxt)
+	end
+
+	local function rebuildBuyList()
+		for _, r in pairs(shopUI.buyRows) do
+			r.btn:Destroy()
+		end
+		table.clear(shopUI.buyRows)
+		local stock = ShopSys.getStock(ShopSys.shopKey)
+		local order = 0
+		for _, entry in ipairs(stock) do
+			order += 1
+			local id = tostring(entry.Item)
+			local r = makeItemRow(shopUI.buyScroll, order)
+			r.entry = entry
+			r.name.Text = ShopSys.itemName(id)
+			r.price.Text = tostring(tonumber(entry.Price) or 0) .. " R"
+			r.btn.Activated:Connect(function()
+				if ShopSys.busy then
+					return
+				end
+				ShopSys.buySelected[id] = if ShopSys.buySelected[id] then nil else true
+				refreshBuyVisuals()
+			end)
+			shopUI.buyRows[id] = r
+		end
+		shopUI.buyScroll.CanvasPosition = Vector2.new(0, 0)
+		refreshBuyVisuals()
+	end
+
+	local function sellSignature(list)
+		local ids = {}
+		for i, s in ipairs(list) do
+			ids[i] = s.id
+		end
+		return table.concat(ids, "|")
+	end
+
+	local function refreshSellVisuals()
+		if unloaded then
+			return
+		end
+		local list = ShopSys.getSellables()
+		local sig = sellSignature(list)
+		if sig ~= shopUI.sellSignature then
+			shopUI.sellSignature = sig
+			local present = {}
+			for _, s in ipairs(list) do
+				present[s.id] = true
+			end
+			if not ShopSys.sellFull then
+				for id in pairs(ShopSys.sellSelected) do
+					if not present[id] then
+						ShopSys.sellSelected[id] = nil
+					end
+				end
+			end
+			if shopUI.sellEmptyRow then
+				shopUI.sellEmptyRow:Destroy()
+				shopUI.sellEmptyRow = nil
+			end
+			for _, r in pairs(shopUI.sellRows) do
+				r.btn:Destroy()
+			end
+			table.clear(shopUI.sellRows)
+			table.clear(shopUI.sellRowOrder)
+			if #list == 0 then
+				local empty = Instance.new("TextLabel")
+				empty.LayoutOrder = 1
+				empty.Size = UDim2.new(1, 0, 0, 40)
+				empty.BackgroundTransparency = 1
+				empty.Font = Enum.Font.Gotham
+				empty.Text = "Nothing sellable in your bag."
+				empty.TextSize = 10
+				empty.TextColor3 = COLORS.Muted
+				empty.TextXAlignment = Enum.TextXAlignment.Center
+				empty.TextYAlignment = Enum.TextYAlignment.Center
+				empty.Parent = shopUI.sellScroll
+				shopUI.sellEmptyRow = empty
+			else
+				for i, s in ipairs(list) do
+					local r = makeItemRow(shopUI.sellScroll, i)
+					r.name.Text = s.name
+					r.price.Visible = false
+					r.name.Size = UDim2.new(0.78, -20, 0, 17)
+					r.sub.Size = UDim2.new(0.78, -20, 0, 14)
+					r.btn.Activated:Connect(function()
+						if ShopSys.busy then
+							return
+						end
+						if ShopSys.sellFull then
+							ShopSys.sellKeep[s.id] = if ShopSys.sellKeep[s.id] then nil else true
+						else
+							ShopSys.sellSelected[s.id] = if ShopSys.sellSelected[s.id] then nil else true
+						end
+						refreshSellVisuals()
+					end)
+					shopUI.sellRows[s.id] = r
+					shopUI.sellRowOrder[#shopUI.sellRowOrder + 1] = s.id
+				end
+			end
+			shopUI.sellScroll.CanvasPosition = Vector2.new(0, 0)
+		end
+		local byId = {}
+		for _, s in ipairs(list) do
+			byId[s.id] = s
+		end
+		local qtyPer = math.max(1, math.floor(tonumber(ShopSys.sellQty) or 1))
+		for _, id in ipairs(shopUI.sellRowOrder) do
+			local r = shopUI.sellRows[id]
+			local s = byId[id]
+			if r and s then
+				local selected
+				if ShopSys.sellFull then
+					selected = ShopSys.sellKeep[id] == true
+					r.bar.BackgroundColor3 = COLORS.Green
+					r.stroke.Color = selected and COLORS.Green or COLORS.Stroke
+					r.btn.BackgroundColor3 = selected and COLORS.RowSelected or COLORS.Card
+					r.stroke.Transparency = selected and 0.15 or 0.45
+					r.owned.Text = "Owned " .. tostring(s.count)
+					if selected then
+						r.sub.Text = "Keep (not selling)"
+						r.sub.TextColor3 = COLORS.Green
+					else
+						r.sub.Text = "Selling full stack"
+						r.sub.TextColor3 = COLORS.Muted
+					end
+				else
+					selected = ShopSys.sellSelected[id] == true
+					r.bar.BackgroundColor3 = COLORS.Accent
+					r.btn.BackgroundColor3 = selected and COLORS.RowSelected or COLORS.Card
+					r.stroke.Color = selected and COLORS.Accent or COLORS.Stroke
+					r.stroke.Transparency = selected and 0.15 or 0.45
+					r.owned.Text = "Owned " .. tostring(s.count)
+					local amount = math.min(qtyPer, s.count)
+					if selected then
+						r.sub.Text = string.format("Selling %d", amount)
+						r.sub.TextColor3 = COLORS.Green
+					else
+						r.sub.Text = ""
+					end
+				end
+				r.bar.Visible = selected
+			end
+		end
+		shopUI.sellQty.value.Text = tostring(ShopSys.sellQty)
+		local stepperColor = ShopSys.sellFull and COLORS.Muted or COLORS.Text
+		shopUI.sellQty.minus.TextColor3 = stepperColor
+		shopUI.sellQty.plus.TextColor3 = stepperColor
+		shopUI.sellQty.value.TextColor3 = stepperColor
+		shopUI.sellFullBtn.Text = ShopSys.sellFull and "Full Stacks: ON" or "Full Stacks: OFF"
+		shopUI.sellFullBtn.BackgroundColor3 = ShopSys.sellFull and COLORS.Accent or COLORS.Card
+		shopUI.sellFullBtn.TextColor3 = ShopSys.sellFull and COLORS.Text or COLORS.Muted
+		shopUI.sellFullStroke.Color = ShopSys.sellFull and COLORS.Accent or COLORS.Stroke
+		shopUI.sellFullStroke.Transparency = ShopSys.sellFull and 0.15 or 0.45
+
+		local _, _, kinds = ShopSys.sellPlan()
+		local names = {}
+		if ShopSys.sellFull then
+			for _, s in ipairs(list) do
+				if ShopSys.sellKeep[s.id] then
+					names[#names + 1] = s.name
+				end
+			end
+			shopUI.sellTotalLbl.Text = #names == 0 and "Selling all full stacks" or ("Keep: " .. table.concat(names, ", "))
+		else
+			for _, s in ipairs(list) do
+				if ShopSys.sellSelected[s.id] then
+					names[#names + 1] = s.name
+				end
+			end
+			shopUI.sellTotalLbl.Text = #names == 0 and "Select items to sell" or ("Sell: " .. table.concat(names, ", "))
+		end
+		shopUI.sellTotalLbl.TextColor3 = #names > 0 and (ShopSys.sellFull and COLORS.Green or COLORS.Text) or COLORS.Muted
+		shopUI.sellAllBtn.Visible = not ShopSys.sellFull
+		shopUI.sellActionBtn.Text = ShopSys.sellFull and "Sell Full Stacks" or "Sell Selected"
+		local active = kinds > 0 and not ShopSys.busy
+		shopUI.sellActionBtn.BackgroundColor3 = active and COLORS.Accent or COLORS.Control
+		shopUI.sellActionBtn.TextColor3 = active and COLORS.Text or COLORS.Muted
+		shopUI.sellActionStroke.Color = active and COLORS.Accent or COLORS.Stroke
+		shopUI.sellActionStroke.Transparency = active and 0.15 or 0.45
+	end
+
+	local function refreshStatusLabels()
+		if unloaded then
+			return
+		end
+		local color = COLORS.Muted
+		if ShopSys.statusKind == "ok" then
+			color = COLORS.Green
+		elseif ShopSys.statusKind == "err" then
+			color = COLORS.Red
+		end
+		local text = ShopSys.status or ""
+		shopUI.buyStatusLbl.Text = text
+		shopUI.buyStatusLbl.TextColor3 = color
+		shopUI.sellStatusLbl.Text = text
+		shopUI.sellStatusLbl.TextColor3 = color
+	end
+
+	local function refreshLogLabel()
+		if unloaded then
+			return
+		end
+		local lines = ShopSys.log or {}
+		if #lines == 0 then
+			shopUI.logLbl.Text = "No activity yet."
+		else
+			shopUI.logLbl.Text = table.concat(lines, "\n")
+		end
+	end
+
+	local function refreshRouteLabel()
+		if unloaded then
+			return
+		end
+		local coins = tonumber(LocalPlayer:GetAttribute("Coins")) or 0
+		if LocalPlayer:GetAttribute("RemoteShopOwned") == true then
+			shopUI.routeLbl.Text = string.format("Runes %d  |  Remote Shop pass active: buy/sell runs instantly from anywhere.", coins)
+		elseif ShopSys.travelMode == "walk" then
+			shopUI.routeLbl.Text = string.format("Runes %d  |  Walk: pathfind to the portal and shopkeeper, then walk back. Turn Auto Battle / Auto Mine OFF while shopping.", coins)
+		elseif ShopSys.travelMode == "tween" then
+			shopUI.routeLbl.Text = string.format("Runes %d  |  Tween: glide to the portal and shopkeeper at Auto Battle Tween Speed, then back. Turn Auto Battle / Auto Mine OFF while shopping.", coins)
+		else
+			shopUI.routeLbl.Text = string.format("Runes %d  |  Auto Hop: portal-hop to the Town shopkeeper and back. Turn Auto Battle / Auto Mine OFF while shopping.", coins)
+		end
+	end
+
+	local function refreshTravelVisuals()
+		if unloaded then
+			return
+		end
+		local current = ShopSys.travelMode
+		for key, ref in pairs(shopUI.travelBtns) do
+			local selected = current == key
+			ref.btn.BackgroundColor3 = selected and COLORS.Accent or COLORS.Card
+			ref.btn.TextColor3 = selected and COLORS.Text or COLORS.Muted
+			ref.stroke.Color = selected and COLORS.Accent or COLORS.Stroke
+			ref.stroke.Transparency = selected and 0.15 or 0.45
+		end
+	end
+	shopUI.refreshTravelVisuals = refreshTravelVisuals
+	shopUI.refreshRouteLbl = refreshRouteLabel
+
+	local function refreshAllShop()
+		if unloaded then
+			return
+		end
+		refreshBuyVisuals()
+		refreshSellVisuals()
+		refreshStatusLabels()
+		refreshLogLabel()
+		refreshTravelVisuals()
+		refreshRouteLabel()
+	end
+
+	ShopSys.refreshBuyVisuals = refreshBuyVisuals
+	ShopSys.refreshSellVisuals = refreshSellVisuals
+	ShopSys.refreshStatus = refreshStatusLabels
+	ShopSys.refreshLog = refreshLogLabel
+	ShopSys.refreshAll = refreshAllShop
+	ShopSys.rebuildBuy = function()
+		rebuildBuyList()
+		refreshBuyVisuals()
+	end
+	ShopSys.onInventory = function()
+		if activeTabName == "Shop" then
+			refreshAllShop()
+		end
+	end
+
+	rebuildBuyList()
+	refreshAllShop()
+
+	track(LocalPlayer:GetAttributeChangedSignal("Coins"):Connect(function()
+		refreshBuyVisuals()
+		refreshRouteLabel()
+	end))
+	track(LocalPlayer:GetAttributeChangedSignal("Level"):Connect(refreshBuyVisuals))
+	track(LocalPlayer:GetAttributeChangedSignal("RemoteShopOwned"):Connect(function()
+		refreshBuyVisuals()
+		refreshRouteLabel()
+	end))
+	track(tabs.Shop.Btn.Activated:Connect(function()
+		if not unloaded then
+			if ShopSys.rebuildBuy then
+				ShopSys.rebuildBuy()
+			end
+			refreshAllShop()
+		end
+	end))
+end
+
 -- Refreshers
 refreshButtons = function()
 	if unloaded then
 		return
 	end
 	switches.farm(autoFarm)
+	switches.hopBoss(autoHopDeadBoss)
 	switches.mine(autoMine)
-	switches.skills(autoSkills)
+	if Timers.refreshSkillButtons then
+		Timers.refreshSkillButtons()
+	end
 	switches.otherRespawn(autoRespawnTown)
 	switches.otherSprint(autoSprint)
 	switches.hpPot(autoHpPot)
@@ -5015,7 +7016,7 @@ updateStatsUI = function()
 		homeMaterialStatus.Text = string.format("Lv %d (Job %d) | Runes: %d (%+d) | Cu %d Iron %d Sil %d Au %d", lvl, jlvl, coinsNow, coinsNow - (Timers.coinsAtStart or coinsNow), inventoryItems.CopperOre or 0, inventoryItems.IronOre or 0, inventoryItems.SilverOre or 0, inventoryItems.GoldOre or 0)
 	end
 
-	homeFarmStatus.Text = string.format("Auto Farm: %s  (%s)", autoFarm and "ON" or "OFF", summarizeSelection(selectedEnemies, "Any (Nearest)"))
+	homeFarmStatus.Text = string.format("Auto Battle: %s  (%s)", autoFarm and "ON" or "OFF", summarizeSelection(selectedEnemies, "Any (Nearest)"))
 	homeFarmStatus.TextColor3 = autoFarm and COLORS.Green or COLORS.Text
 
 	homeMineStatus.Text = string.format("Auto Mine: %s  (%s)", autoMine and "ON" or "OFF", summarizeSelection(selectedOres, "Any (Mineable)"))
@@ -5025,12 +7026,7 @@ updateStatsUI = function()
 		if LocalPlayer:GetAttribute("Mining") == true then
 			homeTargetStatus.Text = "Current Action: Mining ore..."
 		else
-			local status = Timers.actionStatus
-			if type(status) == "string" and (string.find(status, "Waiting", 1, true) or string.find(status, "required", 1, true)) then
-				homeTargetStatus.Text = status
-			else
-				homeTargetStatus.Text = "Current Action: Moving to " .. summarizeSelection(selectedOres, "Any (Mineable)")
-			end
+			homeTargetStatus.Text = "Current Action: Moving to " .. summarizeSelection(selectedOres, "Any (Mineable)")
 		end
 	elseif currentTarget and isAliveMonster(currentTarget) then
 		local hum = currentTarget:FindFirstChildOfClass("Humanoid") :: Humanoid
@@ -5221,6 +7217,21 @@ end
 				end
 			end
 		end
+		if Timers.shopUI then
+			local su = Timers.shopUI
+			if su.buyActionBtn then
+				addFeature("Shop", "Buy Items", "Buy Selected", su.buyActionBtn)
+			end
+			if su.sellActionBtn then
+				addFeature("Shop", "Sell Items", "Sell Selected", su.sellActionBtn)
+			end
+			for key, ref in pairs(su.tabBtns or {}) do
+				addFeature("Shop", "Buy Items", "Shop " .. (ShopSys.ShopNames[key] or tostring(key)), ref.btn)
+			end
+			for key, ref in pairs(su.travelBtns or {}) do
+				addFeature("Shop", "Shop Activity", "Travel " .. (ShopSys.TravelModeLabels[key] or tostring(key)), ref.btn)
+			end
+		end
 		if Timers.PF and Timers.PF.ui and Timers.PF.ui.header then
 			addFeature("Settings", "Configs", "Config Profile", Timers.PF.ui.header)
 		end
@@ -5386,6 +7397,7 @@ end
 
 	UI.screenGui = screenGui
 	UI.mainFrame = mainFrame
+	fkerMainFrame = mainFrame
 	UI.securityBanner = securityBanner
 	UI.header = header
 	UI.sideToggleBtn = sideToggleBtn
@@ -5403,6 +7415,18 @@ end
 end
 buildUI()
 
+-- A newer run superseded this one while startup yielded (WaitForChild/require):
+-- drop our UI and stop before registering loops or cleanup.
+if ENV.__RunegardFarmSerial ~= runSerial then
+	unloaded = true
+	if UI.screenGui then
+		pcall(function()
+			UI.screenGui:Destroy()
+		end)
+	end
+	return
+end
+
 -- =========================================================================
 -- Core Loops (spawned ONLY while feature is ON)
 -- =========================================================================
@@ -5419,10 +7443,6 @@ local function trySwingWeapon(myHrp: BasePart, target: Model, targetHrp: BasePar
 		return
 	end
 	local cd = toolCfg.Cooldown * (LocalPlayer:GetAttribute("AtkSpeedMult") or 1) + 0.03
-	if Timers.humanizeEnabled then
-		-- Anti-detect: never swing on an exact robotic cadence.
-		cd = cd + math.random() * 0.06
-	end
 	local now = os.clock()
 	if (now - lastAttackAt) >= cd then
 		lastAttackAt = now
@@ -5468,7 +7488,7 @@ setAutoFarm = function(enabled: boolean)
 	end
 
 	-- Global monster scan helpers. The Monsters folder is world-wide (all zones at once),
-	-- so auto farm can see every living mob anywhere and route to it instead of idling
+	-- so Auto Battle can see every living mob anywhere and route to it instead of idling
 	-- on dead bosses or a locked zone. Scoped inside setAutoFarm to keep top-level
 	-- register count unchanged.
 	local ZONE_PREFIX = { F_ = "Field", VR_ = "Highlands", DS_ = "Desert", WW_ = "Whisperwood", FP_ = "Frostpeak", SR_ = "SunkenRuins" }
@@ -5533,7 +7553,7 @@ setAutoFarm = function(enabled: boolean)
 			-- Close mobs are in the player's current coordinate frame (covers rifts/events),
 			-- but never in a town/safe zone: town is tiny and nearby field mobs across
 			-- the gate/river would otherwise be misclassified as living in town, making
-			-- Auto Farm walk into the fence and stand there instead of taking the portal.
+			-- Auto Battle walk into the fence and stand there instead of taking the portal.
 			local zone: string?
 			local inTown = Timers.townOfZone(myZone) == myZone
 			if not inTown and (pos - myPos).Magnitude <= 900 then
@@ -5568,17 +7588,13 @@ setAutoFarm = function(enabled: boolean)
 		return list
 	end
 
-	local function pickFarmPlan(myPos: Vector3, myZone: string, curTarget: Model?, killCounts: { [string]: number })
+	local function pickFarmPlan(myPos: Vector3, myZone: string, curTarget: Model?)
 		local list = scanGlobalMonsters(myPos, myZone)
 		local hasFilter = next(selectedEnemies) ~= nil
+		local bestAllowedCur, bestAllowedCurDist = nil, math.huge
 		local bestAnyCur, bestAnyCurDist = nil, math.huge
+		local allowedZones: { [string]: boolean } = {}
 		local anyZones: { [string]: boolean } = {}
-
-		-- Per selected name: nearest living model in the current zone, and the
-		-- first reachable zone holding one. killCounts drives the even split.
-		local nearModel: { [string]: { model: Model, pos: Vector3, dist: number } } = {}
-		local zoneFor: { [string]: string } = {}
-		local zoneRank: { [string]: number } = {}
 
 		for _, e in ipairs(list) do
 			local allowed = (not hasFilter) or selectedEnemies[e.name] == true
@@ -5588,25 +7604,28 @@ setAutoFarm = function(enabled: boolean)
 					bestAnyCurDist = d
 					bestAnyCur = e
 				end
-				if allowed then
-					local cur = nearModel[e.name]
-					if not cur or d < cur.dist then
-						nearModel[e.name] = { model = e.model, pos = e.pos, dist = d }
-					end
+				if allowed and d < bestAllowedCurDist then
+					bestAllowedCurDist = d
+					bestAllowedCur = e
 				end
 			elseif portalPosFor(myZone, e.zone) ~= nil then
-				anyZones[e.zone] = true
 				if allowed then
-					local rank = 100
-					for i, z in ipairs(ZONE_ORDER) do
-						if z == e.zone then
-							rank = i
-							break
+					allowedZones[e.zone] = true
+				end
+				anyZones[e.zone] = true
+			end
+		end
+
+		if hasFilter then
+			-- Selected targets may not be streamed into workspace yet (other zones).
+			-- Route toward their WorldZone from the monster index instead of idling.
+			for enemyName, enabled in pairs(selectedEnemies) do
+				if enabled then
+					local info = knownEnemyMap[enemyName]
+					if info and type(info.WorldZone) == "string" and info.WorldZone ~= "" and info.WorldZone ~= myZone then
+						if portalPosFor(myZone, info.WorldZone) ~= nil and not isBossKnownDead(enemyName, myZone) then
+							allowedZones[info.WorldZone] = true
 						end
-					end
-					if not zoneFor[e.name] or rank < (zoneRank[e.name] or 101) then
-						zoneFor[e.name] = e.zone
-						zoneRank[e.name] = rank
 					end
 				end
 			end
@@ -5624,140 +7643,66 @@ setAutoFarm = function(enabled: boolean)
 			return nil
 		end
 
-		-- Even split: the selected mob with the fewest kills wins; a selected boss
-		-- outranks every non-boss so bosses always get killed first. Ties prefer a
-		-- mob already in this zone, then zone order, then name for a stable pick.
-		local function chooseBalanced(): string?
-			local best: string? = nil
-			local bestIsBoss = false
-			for name in pairs(selectedEnemies) do
-				if nearModel[name] or zoneFor[name] then
-					local info = knownEnemyMap[name]
-					local isBoss = (info and info.Boss) == true
-					local count = killCounts[name] or 0
-					if not best then
-						best, bestIsBoss = name, isBoss
-					else
-						local bestCount = killCounts[best] or 0
-						local better = false
-						if isBoss ~= bestIsBoss then
-							better = isBoss
-						elseif count ~= bestCount then
-							better = count < bestCount
-						else
-							local mineNear = nearModel[name] ~= nil
-							local bestNear = nearModel[best] ~= nil
-							if mineNear ~= bestNear then
-								better = mineNear
-							elseif mineNear and bestNear then
-								better = nearModel[name].dist < nearModel[best].dist
-							else
-								local myRank = zoneRank[name] or 101
-								local bestRank = zoneRank[best] or 101
-								if myRank ~= bestRank then
-									better = myRank < bestRank
-								else
-									better = name < best
-								end
-							end
-						end
-						if better then
-							best, bestIsBoss = name, isBoss
-						end
-					end
-				end
+		-- Priority: selected targets anywhere reachable > global fallback (nearest living mob).
+		local allowedZone = firstZone(allowedZones)
+		local anyZone = firstZone(anyZones)
+
+		local function keepCurrent(chosen, expectAllowed: boolean)
+			if not (chosen and curTarget and curTarget ~= chosen.model) then
+				return chosen
 			end
-			return best
+			if not isAliveMonster(curTarget) then
+				return chosen
+			end
+			local curHrp = curTarget:FindFirstChild("HumanoidRootPart")
+			if not (curHrp and curHrp:IsA("BasePart")) then
+				return chosen
+			end
+			local curZone = monsterWorldZone(curTarget)
+			if curZone and curZone ~= myZone then
+				return chosen
+			end
+			local curAllowed = (not hasFilter) or selectedEnemies[getMonsterDisplayName(curTarget)] == true
+			if curAllowed ~= expectAllowed then
+				return chosen
+			end
+			if (curHrp.Position - myPos).Magnitude < 160 then
+				return { model = curTarget, name = getMonsterDisplayName(curTarget), pos = curHrp.Position, zone = myZone }
+			end
+			return chosen
 		end
 
-		local chosenName: string? = nil
 		if hasFilter then
-			chosenName = chooseBalanced()
-		end
-
-		if chosenName then
-			local near = nearModel[chosenName]
-			if near then
-				-- Hold the current model of the chosen type so the farm does not
-				-- swap between two identical mobs mid-fight.
-				if curTarget and curTarget ~= near.model and isAliveMonster(curTarget)
-					and getMonsterDisplayName(curTarget) == chosenName then
-					local curHrp = curTarget:FindFirstChild("HumanoidRootPart")
-					local curZone = monsterWorldZone(curTarget)
-					if curHrp and curHrp:IsA("BasePart")
-						and (not curZone or curZone == myZone)
-						and (curHrp.Position - myPos).Magnitude < 160 then
-						return { target = curTarget, name = chosenName, desiredZone = myZone, fallback = false }
-					end
-				end
-				return { target = near.model, name = chosenName, desiredZone = myZone, fallback = false }
+			-- Strict target mode: only selected enemies may be fought. If none are
+			-- alive/visible right now, travel to a selected target's zone or wait in
+			-- place; never fall back to an unselected mob.
+			if bestAllowedCur then
+				return { target = keepCurrent(bestAllowedCur, true).model, desiredZone = myZone, fallback = false }
 			end
-			return { target = nil, name = chosenName, desiredZone = zoneFor[chosenName] or myZone, fallback = false }
-		end
-
-		if not hasFilter then
-			if bestAnyCur then
-				if curTarget and curTarget ~= bestAnyCur.model and isAliveMonster(curTarget) then
-					local curHrp = curTarget:FindFirstChild("HumanoidRootPart")
-					local curZone = monsterWorldZone(curTarget)
-					if curHrp and curHrp:IsA("BasePart")
-						and (not curZone or curZone == myZone)
-						and (curHrp.Position - myPos).Magnitude < 160 then
-						return { target = curTarget, name = getMonsterDisplayName(curTarget), desiredZone = myZone, fallback = false }
-					end
-				end
-				return { target = bestAnyCur.model, name = bestAnyCur.name, desiredZone = myZone, fallback = false }
+			if allowedZone then
+				return { target = nil, desiredZone = allowedZone, fallback = false }
 			end
-			local anyZone = firstZone(anyZones)
-			if anyZone then
-				return { target = nil, desiredZone = anyZone, fallback = false }
-			end
-			return { target = nil, desiredZone = myZone, fallback = false, noMobs = true }
+			return { target = nil, desiredZone = myZone, fallback = false, waiting = true, noMobs = true }
 		end
-
-		-- Strict target mode: only the selected enemies may be fought. If none are
-		-- visible right now, route to the zone of the next target in the even-split
-		-- queue; never fall back to an unselected mob. Dead bosses are skipped via
-		-- isBossKnownDead (server BossTimers) so the farm waits instead.
-		local wantedName: string? = nil
-		local wantedZone: string? = nil
-		local wantedIsBoss = false
-		local wantedCount = math.huge
-		local sawLocked = false
-		local sawDeadBoss = false
-		for enemyName, enabled in pairs(selectedEnemies) do
-			if enabled then
-				local info = knownEnemyMap[enemyName]
-				if info then
-					local wz = info.WorldZone
-					local isBoss = info.Boss == true
-					local count = killCounts[enemyName] or 0
-					if not isZoneReachable(wz, myZone) then
-						sawLocked = true
-					elseif isBossKnownDead(enemyName, myZone) then
-						sawDeadBoss = true
-					elseif not wantedName
-						or (isBoss and not wantedIsBoss)
-						or (isBoss == wantedIsBoss and count < wantedCount) then
-						wantedName = enemyName
-						wantedZone = wz
-						wantedIsBoss = isBoss
-						wantedCount = count
-					end
-				end
-			end
+		if bestAnyCur then
+			return { target = keepCurrent(bestAnyCur, false).model, desiredZone = myZone, fallback = false }
 		end
-		if wantedName and wantedZone then
-			return { target = nil, name = wantedName, desiredZone = wantedZone, fallback = false, waiting = true }
+		if anyZone then
+			return { target = nil, desiredZone = anyZone, fallback = false }
 		end
-		return { target = nil, desiredZone = myZone, fallback = false, waiting = true, noMobs = true, idle = true, sawLocked = sawLocked, sawDeadBoss = sawDeadBoss }
+		return { target = nil, desiredZone = myZone, fallback = false, noMobs = true }
 	end
 
 	task.spawn(function()
+		if type(setthreadidentity) == "function" then
+			pcall(setthreadidentity, 8)
+		end
 		local pathState = { waypoints = nil, wpIndex = 1, lastPathAt = 0, lastGoalPos = nil, stuckOrigin = nil, stuckSince = 0 }
 		local emptySpawnPos: Vector3? = nil
 		local atEmptySpawnSince = 0
 		local lastFarmZone = tostring(LocalPlayer:GetAttribute("Zone") or "Town")
+		local nextBagCheckAt = 0
+		local nextAutoSellAt = 0
 
 		local function resetTravelState()
 			pathState.waypoints = nil
@@ -5790,7 +7735,7 @@ setAutoFarm = function(enabled: boolean)
 
 		while autoFarm and not unloaded do
 			-- A single unguarded runtime error used to kill this coroutine while the
-			-- toggle stayed ON: UI said Auto Farm, character stood still forever.
+			-- toggle stayed ON: UI said Auto Battle, character stood still forever.
 			-- pcall restarts the scan loop instead of dying silently.
 			local loopOk, loopErr = pcall(function()
 			while autoFarm and not unloaded do
@@ -5815,6 +7760,58 @@ setAutoFarm = function(enabled: boolean)
 				continue
 			end
 
+			-- Full Stacks ON: pause Auto Battle when the bag fills, run the
+			-- selected-items sell trip, then pick the farm loop back up.
+			if ShopSys.sellFull and not ShopSys.busy then
+				local nowClock = os.clock()
+				if nowClock >= nextBagCheckAt then
+					nextBagCheckAt = nowClock + 0.8
+					refreshInventory()
+				end
+				local bagFresh = ShopSys.bag.updatedAt > 0 and (os.clock() - ShopSys.bag.updatedAt) <= 3
+				if nowClock >= nextAutoSellAt and bagFresh and ShopSys.isBagFull()
+					and (ShopSys.lastRunFinishedAt == 0 or ShopSys.bag.updatedAt >= ShopSys.lastRunFinishedAt) then
+					local _, _, sellKinds = ShopSys.sellPlan()
+					if sellKinds > 0 then
+						bindTargetHp(nil)
+						pcall(TargetLock.Clear)
+						hum:MoveTo(myHrp.Position)
+						resetTravelState()
+						setActionStatus("Current Action: Bag full - selling selected items...")
+						local started = ShopSys.run("sell", { fromFarm = true })
+						if not started then
+							local failMsg = tostring(ShopSys.status or "Bag full - sell trip could not start.")
+							setAutoFarm(false)
+							setActionStatus("Current Action: " .. failMsg)
+							break
+						end
+						while autoFarm and not unloaded and ShopSys.busy do
+							task.wait(0.2)
+						end
+						if not autoFarm or unloaded then
+							break
+						end
+						if ShopSys.lastRunOk then
+							resetTravelState()
+							pathState.freshMoveUntil = os.clock() + 1.5
+							setActionStatus("Current Action: Auto Battle resumed after selling.")
+						else
+							nextAutoSellAt = os.clock() + 8
+						end
+						nextBagCheckAt = os.clock() + 0.6
+						task.wait(0.25)
+						continue
+					else
+						local msg = "Bag full - select items to sell in Shop."
+						setAutoFarm(false)
+						ShopSys.addLog(msg)
+						ShopSys.setStatus(msg, "err")
+						setActionStatus("Current Action: " .. msg)
+						break
+					end
+				end
+			end
+
 			local tool = ensureWeapon(char, hum)
 			local toolType = tool and tool:GetAttribute("ToolType")
 			local toolCfg = toolType and GameConfig.Tools[toolType]
@@ -5832,9 +7829,34 @@ setAutoFarm = function(enabled: boolean)
 			lastFarmZone = myZoneNow
 			local myZone = myZoneNow
 
+			-- Auto Hop When Boss Dead: if every selected boss is dead on this server,
+			-- switch servers through the game's Servers list (ServerListRemotes) and
+			-- let the teleport restart the farm on a fresh server.
+			if autoHopDeadBoss then
+				if Timers.hopInProgress then
+					if Timers.hopRequestedAt and (os.clock() - Timers.hopRequestedAt) > 10 then
+						Timers.hopInProgress = false
+						Timers.nextBossHopAt = os.clock() + 15
+					else
+						hum:MoveTo(myHrp.Position)
+						task.wait(0.4)
+						continue
+					end
+				end
+				local deadBoss = selectedDeadBossName(myZone)
+				if deadBoss and hopToAnotherServer(deadBoss) then
+					bindTargetHp(nil)
+					pcall(TargetLock.Clear)
+					hum:MoveTo(myHrp.Position)
+					resetTravelState()
+					task.wait(0.5)
+					continue
+				end
+			end
+
 			-- GLOBAL SCAN: all living monsters in every zone; selected targets first,
 			-- nearest living mob fallback so farm never idles on dead bosses / locked zones.
-			local plan = pickFarmPlan(myHrp.Position, myZone, currentTarget, enemyKillCount)
+			local plan = pickFarmPlan(myHrp.Position, myZone, currentTarget)
 			local desiredZone = plan.desiredZone
 
 			if desiredZone ~= myZone then
@@ -5875,13 +7897,6 @@ setAutoFarm = function(enabled: boolean)
 				-- No living monster in this zone right now: walk to the nearest WorldIndex
 				-- spawn in THIS zone's frame so mobs stream in; town squares hop to a field.
 				bindTargetHp(nil)
-				if plan.idle then
-					-- Strict target mode: selected target(s) are dead or locked;
-					-- stay put instead of roaming or attacking unselected mobs.
-					setActionStatus("Current Action: Waiting for " .. (plan.name or "selected target") .. "...")
-					task.wait(0.5)
-					continue
-				end
 				local inTown = Timers.townOfZone(myZone) == myZone
 				local spawnPos, spawnName = nil, nil
 				if not inTown then
@@ -5904,15 +7919,13 @@ setAutoFarm = function(enabled: boolean)
 						end
 					end
 				else
+					if next(selectedEnemies) ~= nil then
+						setActionStatus("Current Action: Waiting for selected target...")
+						task.wait(Timers.humanWait(0.4, 0.25))
+						continue
+					end
 					local townZone = Timers.townOfZone(myZone)
 					if townZone == myZone then
-						if next(selectedEnemies) ~= nil then
-							-- Strict target mode: never wander into an unselected zone;
-							-- wait here for the chosen target to be reachable/respawn.
-							setActionStatus("Current Action: Waiting for " .. (plan.name or "selected target") .. "...")
-							task.wait(0.5)
-							continue
-						end
 						-- Safe zone has no mobs: always take a portal out, never idle here.
 						local hopZone = desiredZone ~= myZone and desiredZone or nil
 						local pz = hopZone and portalPosFor(myZone, hopZone) or nil
@@ -5941,8 +7954,24 @@ setAutoFarm = function(enabled: boolean)
 			end
 
 			local targetHrp = target:FindFirstChild("HumanoidRootPart") :: BasePart
-			local edgeOk, edgeVal = pcall(TargetLock.EdgeDistance, target)
-			local edgeDist = (edgeOk and type(edgeVal) == "number" and edgeVal) or (targetHrp.Position - myHrp.Position).Magnitude
+			-- EdgeDistance can fail on mobile executors when the game module tries to
+			-- require internally ("Cannot require a non-RobloxScript module..."). Fall
+			-- back to center distance minus the target's horizontal radius.
+			local okEdge, edgeVal = pcall(TargetLock.EdgeDistance, target)
+			local edgeDist
+			if okEdge and type(edgeVal) == "number" then
+				edgeDist = edgeVal
+			else
+				local centerDist = (targetHrp.Position - myHrp.Position).Magnitude
+				local radius = 0
+				local okExt, ext = pcall(function()
+					return target:GetExtentsSize()
+				end)
+				if okExt and typeof(ext) == "Vector3" then
+					radius = math.max(ext.X, ext.Z) * 0.5
+				end
+				edgeDist = math.max(0, centerDist - radius)
+			end
 
 			if edgeDist <= stopDist then
 				hum:MoveTo(myHrp.Position)
@@ -5966,7 +7995,7 @@ setAutoFarm = function(enabled: boolean)
 			end
 			end)
 			if not loopOk and autoFarm and not unloaded then
-				warn("[FKER] Auto Farm loop recovered: " .. tostring(loopErr))
+				warn("[FKER] Auto Battle loop recovered: " .. tostring(loopErr))
 				setActionStatus("Current Action: Recovering...")
 				task.wait(0.5)
 			end
@@ -5986,6 +8015,9 @@ setAutoMine = function(enabled: boolean)
 	updateStatsUI()
 
 	if not autoMine then
+		if LocalPlayer:GetAttribute("Mining") == "AutoMine" then
+			LocalPlayer:SetAttribute("Mining", nil)
+		end
 		local char = LocalPlayer.Character
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		local hrp = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
@@ -6009,12 +8041,9 @@ setAutoMine = function(enabled: boolean)
 		local lastMineAt = 0
 		local wasMining = false
 		local lastMineZone = tostring(LocalPlayer:GetAttribute("Zone") or "Town")
-		local oreMinedCount: { [string]: number } = {}
-		local activeTargetOreType: string? = nil
-		local miningOreType: string? = nil
 
 		while autoMine and not unloaded do
-			-- Same crash guard as Auto Farm: an unguarded error used to leave the
+			-- Same crash guard as Auto Battle: an unguarded error used to leave the
 			-- toggle ON with the character parked in the safe zone.
 			local loopOk, loopErr = pcall(function()
 			while autoMine and not unloaded do
@@ -6041,19 +8070,11 @@ setAutoMine = function(enabled: boolean)
 			local isMining = LocalPlayer:GetAttribute("Mining") == true
 			if isMining then
 				wasMining = true
-				if activeTargetOreType then
-					miningOreType = activeTargetOreType
-				end
 				hum:MoveTo(myHrp.Position)
 				task.wait(0.25)
 				continue
 			elseif wasMining then
 				wasMining = false
-				if miningOreType then
-					oreMinedCount[miningOreType] = (oreMinedCount[miningOreType] or 0) + 1
-					miningOreType = nil
-				end
-				activeTargetOreType = nil
 				minedCount += 1
 				updateStatsUI()
 				ensurePickaxe(char, hum)
@@ -6078,32 +8099,7 @@ setAutoMine = function(enabled: boolean)
 
 			-- Route across zones via Safe Zone (Town) if not in desiredZone
 			local myZone = myZoneNow
-			local pickPower = getPickaxePower(char)
-			local onlyOreType: string? = nil
-			local desiredZone, mineWaitMsg
-			if next(selectedOres) ~= nil then
-				if activeTargetOreType and not selectedOres[activeTargetOreType] and not isMining then
-					activeTargetOreType = nil
-				end
-				local chosenType, chosenZone, chosenMsg = chooseBalancedOreTarget(myZone, myHrp.Position, pickPower, activeTargetOreType, oreMinedCount)
-				if chosenType then
-					activeTargetOreType = chosenType
-					onlyOreType = chosenType
-				end
-				desiredZone = chosenZone
-				mineWaitMsg = chosenMsg
-			else
-				activeTargetOreType = nil
-				desiredZone, mineWaitMsg = getDesiredMineZone(myZone)
-			end
-			if not desiredZone then
-				-- Strict ore mode: selected ore's zone is locked or no selected
-				-- node exists in the world; stay put instead of mining another ore.
-				hum:MoveTo(myHrp.Position)
-				setActionStatus("Current Action: " .. (mineWaitMsg or "Waiting for selected ore..."))
-				task.wait(0.5)
-				continue
-			end
+			local desiredZone = getDesiredMineZone(myZone)
 			if myZone ~= desiredZone then
 				local portalPos = getPortalBetweenZones(myZone, desiredZone)
 				if portalPos then
@@ -6121,20 +8117,15 @@ setAutoMine = function(enabled: boolean)
 					task.wait(waitDt)
 					continue
 				end
-				-- No walking route from this realm; wait rather than mining the
-				-- wrong zone or walking toward cross-frame coordinates.
-				hum:MoveTo(myHrp.Position)
-				setActionStatus("Current Action: Waiting for route to " .. desiredZone .. "...")
-				task.wait(0.5)
-				continue
 			end
 			pathState.travelGoal = nil
 
-			local ore = findNearestAvailableOre(myHrp.Position, pickPower, desiredZone, onlyOreType)
+			local pickPower = getPickaxePower(char)
+			local ore = findNearestAvailableOre(myHrp.Position, pickPower, desiredZone)
 			if not ore then
 				-- No streamed/selectable ore yet (distant ores have no prompt):
 				-- travel toward the nearest selected-type node so it streams in.
-				local spotPos, spotName = findNearestOreSpotFallback(myHrp.Position, desiredZone, pickPower, onlyOreType)
+				local spotPos, spotName = findNearestOreSpotFallback(myHrp.Position, desiredZone)
 				if spotPos then
 					local flatSpotDist = Vector2.new(spotPos.X - myHrp.Position.X, spotPos.Z - myHrp.Position.Z).Magnitude
 					if flatSpotDist > 12 then
@@ -6144,7 +8135,6 @@ setAutoMine = function(enabled: boolean)
 						continue
 					end
 				end
-				setActionStatus(next(selectedOres) ~= nil and "Current Action: Waiting for selected ore..." or "Current Action: Waiting for ore spawn...")
 				task.wait(Timers.humanWait(0.45, 0.25))
 				continue
 			end
@@ -6158,17 +8148,10 @@ setAutoMine = function(enabled: boolean)
 			end
 			local dir = Vector3.new(myHrp.Position.X - promptPos.X, 0, myHrp.Position.Z - promptPos.Z)
 			dir = dir.Magnitude > 0.1 and dir.Unit or Vector3.new(0, 0, 1)
-			-- Stand close to the prompt part: Humanoid MoveTo parks up to ~1 stud
-			-- short, and the ore model pivot can sit another 2-3 studs back, so
-			-- a 3.2-stud stand point sometimes left every pickaxe swing whiffing.
-			local standPos = promptPos + dir * 2.2
+			local standPos = promptPos + dir * 3.2
 			local flatDist = Vector2.new(promptPos.X - myHrp.Position.X, promptPos.Z - myHrp.Position.Z).Magnitude
 			local promptRange = (pr0 and tonumber(pr0.MaxActivationDistance)) or 9
-			-- Trigger only well inside the prompt radius AND inside the pickaxe's
-			-- actual hit range: standing near the prompt edge started Mining=true
-			-- while every swing whiffed (ore never depleted, Mining stuck true).
-			local pickRange = (GameConfig.Tools and GameConfig.Tools.Pickaxe and tonumber(GameConfig.Tools.Pickaxe.Range)) or 6.5
-			local mineRange = math.clamp(math.min(promptRange - 2.0, pickRange - 2.5), 3.2, 4.2)
+			local mineRange = math.max(4.5, promptRange - 1.5)
 
 			if flatDist > mineRange then
 				local waitDt = moveToTarget(hum, myHrp, standPos, pathState, false)
@@ -6211,11 +8194,11 @@ local function cleanup()
 		return
 	end
 	unloaded = true
-	if Timers.antiDetect and Timers.antiDetect.stop then
-		pcall(Timers.antiDetect.stop)
-	end
 	autoFarm = false
 	autoMine = false
+	if LocalPlayer:GetAttribute("Mining") == "AutoMine" then
+		LocalPlayer:SetAttribute("Mining", nil)
+	end
 	autoHpPot = false
 	autoSpPot = false
 	bindTargetHp(nil)
@@ -6236,6 +8219,10 @@ local function cleanup()
 	if ENV.__RunegardAutoFarmCleanup == cleanup then
 		ENV.__RunegardAutoFarmCleanup = nil
 	end
+end
+if ENV.__RunegardFarmSerial ~= runSerial then
+	pcall(cleanup)
+	return
 end
 ENV.__RunegardAutoFarmCleanup = cleanup
 
@@ -6485,12 +8472,9 @@ track(LocalPlayer.Idled:Connect(function()
 	if not antiAfkEnabled or unloaded then
 		return
 	end
-	local vu = game:GetService("VirtualUser")
-	-- Separate pcalls: capture fails on some touch clients and must not skip the click.
 	pcall(function()
+		local vu = game:GetService("VirtualUser")
 		vu:CaptureController()
-	end)
-	pcall(function()
 		vu:ClickButton2(Vector2.new())
 	end)
 end))
@@ -6501,7 +8485,7 @@ end))
 -- (config alone is not read until the script runs again), so toggling OFF truly stops it.
 -- (flag/script names inlined in applyAutoRunQueue below to save registers)
 
-applyAutoRunQueue = function()
+local function applyAutoRunQueue()
 	if unloaded then
 		return
 	end
@@ -6576,12 +8560,9 @@ end
 	pcall(queue_on_teleport, bootstrap)
 end
 
-do
-	local function connectPromptOverlay(promptOverlay: Instance?)
-		if not promptOverlay or Timers.promptOverlayHooked == promptOverlay then
-			return
-		end
-		Timers.promptOverlayHooked = promptOverlay
+pcall(function()
+	local promptOverlay = CoreGui:FindFirstChild("RobloxPromptGui") and CoreGui.RobloxPromptGui:FindFirstChild("promptOverlay")
+	if promptOverlay then
 		track(promptOverlay.ChildAdded:Connect(function(child)
 			if not autoReconnectEnabled or unloaded then
 				return
@@ -6603,37 +8584,7 @@ do
 			end
 		end))
 	end
-	local rpg
-	pcall(function()
-		rpg = CoreGui:FindFirstChild("RobloxPromptGui")
-	end)
-	local po = rpg and rpg:FindFirstChild("promptOverlay")
-	if po then
-		connectPromptOverlay(po)
-	else
-		-- RobloxPromptGui/promptOverlay can be created after join; bind when it shows up.
-		pcall(function()
-			track(CoreGui.DescendantAdded:Connect(function(d)
-				if d.Name == "promptOverlay" and d.Parent and d.Parent.Name == "RobloxPromptGui" then
-					connectPromptOverlay(d)
-				end
-			end))
-		end)
-		task.spawn(function()
-			while not unloaded and not Timers.promptOverlayHooked do
-				task.wait(1)
-				local r, p
-				pcall(function()
-					r = CoreGui:FindFirstChild("RobloxPromptGui")
-					p = r and r:FindFirstChild("promptOverlay")
-				end)
-				if p then
-					connectPromptOverlay(p)
-				end
-			end
-		end)
-	end
-end
+end)
 
 -- Event-driven game listeners + init (scoped block: saves global registers)
 do
@@ -6643,16 +8594,16 @@ if _mf then
 end
 _mf = nil
 
-if RM.InventoryChanged and RM.InventoryChanged:IsA("RemoteEvent") then
-	track(RM.InventoryChanged.OnClientEvent:Connect(function()
+if InventoryChangedRE and InventoryChangedRE:IsA("RemoteEvent") then
+	track(InventoryChangedRE.OnClientEvent:Connect(function()
 		scheduleInventoryRefresh()
 		scheduleEquipBestGear()
 		scheduleEquipBestTitle()
 		CraftSys.schedule()
 	end))
 end
-if RM.LevelUp and RM.LevelUp:IsA("RemoteEvent") then
-	track(RM.LevelUp.OnClientEvent:Connect(function()
+if LevelUpRE and LevelUpRE:IsA("RemoteEvent") then
+	track(LevelUpRE.OnClientEvent:Connect(function()
 		scheduleEquipBestGear()
 		scheduleEquipBestTitle()
 		CraftSys.schedule()
@@ -6683,6 +8634,9 @@ track(LocalPlayer:GetAttributeChangedSignal("JobLevel"):Connect(updateStatsUI))
 
 -- Periodic dashboard refresh (session timer, rates, materials).
 task.spawn(function()
+	if type(setthreadidentity) == "function" then
+		pcall(setthreadidentity, 8)
+	end
 	while not unloaded do
 		task.wait(1)
 		updateStatsUI()
@@ -6690,42 +8644,28 @@ task.spawn(function()
 end)
 
 do
-	local function bindDefeatPanel(root: Instance?)
-		if not (root and root:IsA("GuiBase2d")) then
-			return
-		end
-		local dp = root.Name == "DefeatPanel" and root or root:FindFirstChild("DefeatPanel", true)
-		if dp and dp:IsA("GuiObject") and Timers.defeatPanelBound ~= dp then
-			Timers.defeatPanelBound = dp
-			track(dp:GetPropertyChangedSignal("Visible"):Connect(tryRespawnToTown))
-		end
-	end
 	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-	if pg then
-		bindDefeatPanel(pg:FindFirstChild("DefeatGui"))
-		-- DefeatGui spawns after join on some clients; bind its DefeatPanel when it appears.
-		track(pg.DescendantAdded:Connect(function(d)
-			if d.Name == "DefeatPanel" and d:IsA("GuiObject") then
-				bindDefeatPanel(d)
-			end
-		end))
+	local dg = pg and pg:FindFirstChild("DefeatGui")
+	local dp = dg and dg:FindFirstChild("DefeatPanel")
+	if dp and dp:IsA("GuiObject") then
+		track(dp:GetPropertyChangedSignal("Visible"):Connect(tryRespawnToTown))
 	end
 end
 
 -- Security Check watcher: detect the anti-bot dialog, pause, and resume after you solve it.
 -- Detection only - never reads/types/submits the code.
 local function watchSecurityGui(guiObj: Instance?)
-	if not (guiObj and guiObj:IsA("GuiBase2d")) then
+	if not (guiObj and guiObj:IsA("GuiObject")) then
 		return
 	end
-	-- ScreenGui is GuiBase2d, not GuiObject: only GuiObjects carry Visible/AbsolutePosition.
-	-- Never clear securityWatchConns here; the pg.ChildAdded/ChildRemoved hooks stay live.
-	if guiObj:IsA("GuiObject") then
-		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Visible"):Connect(updateSecurityCheckState))
-		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("AbsolutePosition"):Connect(updateSecurityCheckState))
-	elseif guiObj:IsA("ScreenGui") then
-		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Enabled"):Connect(updateSecurityCheckState))
+	for _, c in ipairs(securityWatchConns) do
+		if c.Connected then
+			c:Disconnect()
+		end
 	end
+	table.clear(securityWatchConns)
+	table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Visible"):Connect(updateSecurityCheckState))
+	table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("AbsolutePosition"):Connect(updateSecurityCheckState))
 end
 
 do
@@ -6735,7 +8675,7 @@ do
 			return
 		end
 		local function onChild(child: Instance)
-			if child:IsA("GuiBase2d") then
+			if child:IsA("GuiObject") then
 				watchSecurityGui(child)
 				updateSecurityCheckState()
 			end
@@ -6744,9 +8684,6 @@ do
 			onChild(child)
 		end
 		table.insert(securityWatchConns, pg.ChildAdded:Connect(onChild))
-		-- CaptchaClient closes by destroying its ScreenGui; without this the
-		-- paused state stuck true after the dialog vanished.
-		table.insert(securityWatchConns, pg.ChildRemoved:Connect(updateSecurityCheckState))
 	end
 	hookSecurityWatch()
 	task.spawn(function()
@@ -6756,335 +8693,6 @@ do
 		end
 	end)
 end
-
--- =========================================================================
--- Anti-Detect / Anti-Ban (always on, hook-free)
--- Mirrors the Headliner / Alkedion layer shape against Runegard's own
--- detection surface (ClientPulse input/yaw telemetry + Security Check):
---   Flag Shield   - synthesizes genuine UserInputService events through
---                   VirtualInputManager (key taps + zero-delta mouse moves)
---                   so ClientPulse always reports a human input cadence. No
---                   hooks and no camera movement.
---   Silent Guard  - effective tween speed stays under the known Security
---                   Check trigger band, swing timing gets jitter, and the
---                   script never writes fake attributes on LocalPlayer.
---   Captcha Solve - reads the visible glyphs off the game's own Security
---                   Check dialog and answers through its real TextBox +
---                   Enter path (remote fallback) with human pacing.
---   Panic Lockdown- Jailed=true (LocalPlayer or character) kills every
---                   automation feature and hides the UI until cleared.
--- State lives in Timers.antiDetect; zero new top-level locals.
--- =========================================================================
-Timers.runAntiDetect = function(AD)
-	Timers.antiDetect = AD
-	AD.stopped = false
-	AD.panic = false
-	AD.autoLock = false
-	AD.solving = false
-	AD.captchaGaveUp = false
-	AD.solvedCount = 0
-	ENV.__RunegardAntiDetect = AD
-
-	local VIM = game:GetService("VirtualInputManager")
-	local UIS = game:GetService("UserInputService")
-	local rnd = math.random
-
-	local function stop()
-		AD.stopped = true
-		if ENV.__RunegardAntiDetect == AD then
-			ENV.__RunegardAntiDetect = nil
-		end
-	end
-	AD.stop = stop
-
-	local function sendKey(code, down)
-		pcall(function()
-			VIM:SendKeyEvent(down, code, false, game)
-		end)
-	end
-
-	local function moveMouseAt(x, y)
-		pcall(function()
-			VIM:SendMouseMoveEvent(x, y, game)
-		end)
-	end
-
-	-- Flag Shield: continuous humanized input pulse (no camera movement).
-	task.spawn(function()
-		local nextMove = os.clock() + 0.25
-		local nextKey = os.clock() + 0.9
-		while not unloaded and not AD.stopped do
-			local now = os.clock()
-			if now >= nextMove then
-				nextMove = now + 0.22 + rnd() * 0.7
-				local p = UIS:GetMouseLocation()
-				moveMouseAt(math.floor(p.X), math.floor(p.Y))
-			end
-			if now >= nextKey then
-				nextKey = now + 0.9 + rnd() * 2.4
-				sendKey(Enum.KeyCode.F13, true)
-				task.wait(0.04 + rnd() * 0.07)
-				sendKey(Enum.KeyCode.F13, false)
-			end
-			task.wait(0.05)
-		end
-	end)
-
-	-- Captcha Solver helpers.
-	local function collectCode(root)
-		local list = {}
-		for _, d in ipairs(root:GetDescendants()) do
-			if d:IsA("TextLabel") and d.Name == "g" and d.Visible then
-				local t = d.Text
-				if type(t) == "string" and t ~= "" then
-					list[#list + 1] = { x = d.Position.X.Scale, ax = d.AbsolutePosition.X, t = t }
-				end
-			end
-		end
-		table.sort(list, function(a, b)
-			if a.x == b.x then
-				return a.ax < b.ax
-			end
-			return a.x < b.x
-		end)
-		local parts = {}
-		for _, item in ipairs(list) do
-			parts[#parts + 1] = item.t
-		end
-		return table.concat(parts)
-	end
-
-	local function captchaRoot()
-		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-		if not pg then
-			return nil
-		end
-		local sg = pg:FindFirstChild("SecurityCheck")
-		if sg and sg.Parent then
-			return sg
-		end
-		local g = securityCheckGui
-		if g and g.Parent then
-			while g and g.Parent and not g:IsA("ScreenGui") do
-				g = g.Parent
-			end
-			if g and g:IsA("ScreenGui") and g.Parent == pg then
-				return g
-			end
-		end
-		return nil
-	end
-
-	local function findTextBox(root)
-		for _, d in ipairs(root:GetDescendants()) do
-			if d:IsA("TextBox") then
-				return d
-			end
-		end
-		return nil
-	end
-
-	local function hasWrongText(root)
-		for _, d in ipairs(root:GetDescendants()) do
-			if d:IsA("TextLabel") and d.Visible then
-				local t = d.Text or ""
-				if string.find(t, "Wrong", 1, true) or string.find(t, "wrong", 1, true) then
-					return true
-				end
-			end
-		end
-		return false
-	end
-
-	AD.solveCaptcha = function()
-		for attempt = 1, 3 do
-			if unloaded or AD.stopped or not securityCheckActive then
-				return true
-			end
-			local root = captchaRoot()
-			if not (root and root.Parent) then
-				return true
-			end
-			local box = findTextBox(root)
-			local code = collectCode(root)
-			if not box or #code == 0 then
-				task.wait(0.35)
-			else
-				if attempt == 1 then
-					task.wait(0.85 + rnd() * 1.25)
-				elseif attempt == 2 then
-					task.wait(0.45 + rnd() * 0.55)
-					local refreshBtn = nil
-					for _, d in ipairs(root:GetDescendants()) do
-						if d:IsA("TextButton") and d.Visible and (d.Text == "New code" or d.Text == "Refresh") then
-							refreshBtn = d
-							break
-						end
-					end
-					if refreshBtn and type(firesignal) == "function" then
-						pcall(firesignal, refreshBtn.Activated)
-						task.wait(0.7 + rnd() * 0.5)
-					end
-				else
-					task.wait(0.35 + rnd() * 0.4)
-				end
-				if unloaded or AD.stopped or not securityCheckActive then
-					return true
-				end
-				root = captchaRoot()
-				if not (root and root.Parent) then
-					return true
-				end
-				box = findTextBox(root)
-				code = collectCode(root)
-				if box and #code > 0 then
-					pcall(function()
-						box:CaptureFocus()
-					end)
-					task.wait(0.12 + rnd() * 0.14)
-					box.Text = code
-					task.wait(0.32 + rnd() * 0.55)
-					sendKey(Enum.KeyCode.Return, true)
-					task.wait(0.05 + rnd() * 0.05)
-					sendKey(Enum.KeyCode.Return, false)
-					local deadline = os.clock() + 1.8
-					while os.clock() < deadline and not unloaded and not AD.stopped do
-						if not root.Parent then
-							return true
-						end
-						if not securityCheckActive then
-							return true
-						end
-						task.wait(0.08)
-					end
-				end
-			end
-			if not securityCheckActive then
-				return true
-			end
-			if root and root.Parent and hasWrongText(root) then
-				task.wait(0.25 + rnd() * 0.35)
-			end
-		end
-		-- Fallback: direct remote answer + replicate CaptchaClient close().
-		local root = captchaRoot()
-		if root and root.Parent then
-			local code = collectCode(root)
-			local remotes = ReplicatedStorage:FindFirstChild("Remotes")
-			local ca = remotes and remotes:FindFirstChild("CaptchaAnswer")
-			if ca and ca:IsA("RemoteFunction") and #code > 0 then
-				local ok, res = pcall(function()
-					return ca:InvokeServer("answer", code)
-				end)
-				if ok and type(res) == "table" and res.done then
-					pcall(function()
-						root:Destroy()
-					end)
-					local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-					if pg then
-						for _, d in ipairs(pg:GetChildren()) do
-							if d:IsA("ScreenGui") then
-								d.Enabled = true
-							end
-						end
-					end
-					pcall(function()
-						local ps = LocalPlayer:FindFirstChild("PlayerScripts")
-						local pm = ps and ps:FindFirstChild("PlayerModule")
-						if pm then
-							require(pm):GetControls():Enable()
-						end
-					end)
-					pcall(updateSecurityCheckState)
-					AD.solvedCount += 1
-					return true
-				end
-			end
-		end
-		return false
-	end
-
-	task.spawn(function()
-		while not unloaded and not AD.stopped do
-			task.wait(0.2)
-			if securityCheckActive and not AD.captchaGaveUp then
-				if not AD.solving then
-					AD.solving = true
-					task.spawn(function()
-						local pok, solved = pcall(AD.solveCaptcha)
-						AD.solving = false
-						if pok and solved == true then
-							AD.solvedCount += 1
-						elseif securityCheckActive and not unloaded and not AD.stopped then
-							AD.captchaGaveUp = true
-							if UI.securityBanner then
-								UI.securityBanner.Text = "SECURITY CHECK OPEN - solve it in-game (automation paused)"
-							end
-							setActionStatus("Current Action: Security Check - solve it manually!")
-						end
-					end)
-				end
-			elseif not securityCheckActive then
-				AD.captchaGaveUp = false
-			end
-		end
-	end)
-
-	-- Panic Lockdown: Jailed=true kills automation + hides UI until cleared.
-	local function jailedNow()
-		if LocalPlayer:GetAttribute("Jailed") == true then
-			return true
-		end
-		local ch = LocalPlayer.Character
-		return ch ~= nil and ch:GetAttribute("Jailed") == true
-	end
-
-	local function panicOn()
-		AD.panic = true
-		pcall(function()
-			setAutoFarm(false)
-		end)
-		pcall(function()
-			setAutoMine(false)
-		end)
-		autoSkills = false
-		autoHpPot = false
-		autoSpPot = false
-		pcall(TargetLock.Clear)
-		if UI.screenGui then
-			UI.screenGui.Enabled = false
-		end
-		-- Keep knob state truthful while the UI is hidden so nothing looks armed on unlock.
-		pcall(refreshButtons)
-	end
-
-	local function panicOff()
-		AD.panic = false
-		if UI.screenGui then
-			UI.screenGui.Enabled = true
-		end
-		pcall(refreshButtons)
-		pcall(updateStatsUI)
-		pcall(setActionStatus, "Current Action: Lockdown cleared - re-enable features")
-	end
-
-	task.spawn(function()
-		while not unloaded and not AD.stopped do
-			local jailed = jailedNow()
-			if jailed and not AD.panic then
-				AD.autoLock = true
-				panicOn()
-			elseif not jailed and AD.autoLock then
-				AD.autoLock = false
-				panicOff()
-			end
-			task.wait(0.35)
-		end
-	end)
-
-	Timers.runAntiDetect = nil
-end
-Timers.runAntiDetect(Timers.antiDetect or {})
 
 -- Initialize
 seedKnownEnemies()
