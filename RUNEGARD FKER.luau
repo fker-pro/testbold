@@ -255,9 +255,9 @@ end
 local updateStatsUI: () -> ()
 local setActionStatus: (string) -> ()
 
--- Security Check (anti-bot captcha) detection.
--- This only DETECTS and pauses automation so you can solve it yourself.
--- It never reads the code, types it, or submits it.
+-- Security Check (anti-bot captcha) detection + anti-detect solver pause.
+-- The anti-detect layer reads the visible glyphs and answers through the real
+-- dialog; automation still pauses here until the dialog closes.
 local function guiText(inst: Instance): string?
 	if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
 		return inst.Text
@@ -302,12 +302,13 @@ local function updateSecurityCheckState()
 		securityCheckGui = found
 		if UI.securityBanner then
 			UI.securityBanner.Visible = true
+			UI.securityBanner.Text = "SECURITY CHECK OPEN - anti-detect solving..."
 		end
-		setActionStatus("Current Action: Security Check - solve it in-game!")
+		setActionStatus("Current Action: Security Check - auto-solving...")
 		local now = os.clock()
 		if now - securityAlertShownAt > 30 then
 			securityAlertShownAt = now
-			warn("[FKER] Security Check detected - automation paused. Solve it in-game, then it resumes.")
+			warn("[FKER] Security Check detected - anti-detect solving it automatically.")
 		end
 	elseif not nowActive and securityCheckActive then
 		securityCheckActive = false
@@ -1009,9 +1010,6 @@ end
 
 local function ensureWeapon(character: Model, humanoid: Humanoid): Tool?
 	ensureDismounted()
-	if LocalPlayer:GetAttribute("Mining") == "AutoMine" then
-		LocalPlayer:SetAttribute("Mining", nil)
-	end
 	local equipped = getWeaponTool(character)
 	if equipped then
 		return equipped
@@ -1081,9 +1079,6 @@ local lastPickaxeEquipAt = 0
 
 local function ensurePickaxe(character: Model, humanoid: Humanoid): Tool?
 	ensureDismounted()
-	if autoMine and LocalPlayer:GetAttribute("Mining") ~= true then
-		LocalPlayer:SetAttribute("Mining", "AutoMine")
-	end
 	local equipped = getPickaxeTool(character)
 	if equipped then
 		return equipped
@@ -1351,6 +1346,11 @@ local function moveToTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state
 	-- Security Check. Hard cap = TWEEN_MAX_SPEED.
 	local dt = 1 / 60
 	local targetSpeed = clampTweenSpeed(autoMine and mineTweenSpeed or farmTweenSpeed)
+	if targetSpeed > TWEEN_WARN_SPEED - 5 then
+		-- Anti-detect silent guard: keep effective travel under the speed band
+		-- that is known to trip the Security Check, regardless of UI setting.
+		targetSpeed = TWEEN_WARN_SPEED - 5
+	end
 	if Timers.humanizeEnabled then
 		-- Smooth speed wobble + occasional micro-pause (bounded, never stalls travel).
 		local seed = state.humanSeed
@@ -4363,16 +4363,7 @@ do
 		applyAutoRunQueue()
 	end)
 
-	local cfgCard = makeCard(settingsPage, 2, "Window")
-	makeActionBtn(cfgCard, 1, "Reset Window Size", function()
-		currentWidth, currentHeight = clampWindowToViewport(DEFAULT_WIDTH, DEFAULT_HEIGHT)
-		if not minimized then
-			mainFrame.Size = UDim2.fromOffset(currentWidth, currentHeight)
-		end
-		saveConfig(false)
-	end)
-
-	local profileCard = makeCard(settingsPage, 3, "Configs")
+	local profileCard = makeCard(settingsPage, 2, "Configs")
 	Timers.PF = {
 		file = "fker_runegard_profiles.json",
 		ui = { rows = {} },
@@ -5427,6 +5418,10 @@ local function trySwingWeapon(myHrp: BasePart, target: Model, targetHrp: BasePar
 		return
 	end
 	local cd = toolCfg.Cooldown * (LocalPlayer:GetAttribute("AtkSpeedMult") or 1) + 0.03
+	if Timers.humanizeEnabled then
+		-- Anti-detect: never swing on an exact robotic cadence.
+		cd = cd + math.random() * 0.06
+	end
 	local now = os.clock()
 	if (now - lastAttackAt) >= cd then
 		lastAttackAt = now
@@ -5990,9 +5985,6 @@ setAutoMine = function(enabled: boolean)
 	updateStatsUI()
 
 	if not autoMine then
-		if LocalPlayer:GetAttribute("Mining") == "AutoMine" then
-			LocalPlayer:SetAttribute("Mining", nil)
-		end
 		local char = LocalPlayer.Character
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		local hrp = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
@@ -6165,12 +6157,17 @@ setAutoMine = function(enabled: boolean)
 			end
 			local dir = Vector3.new(myHrp.Position.X - promptPos.X, 0, myHrp.Position.Z - promptPos.Z)
 			dir = dir.Magnitude > 0.1 and dir.Unit or Vector3.new(0, 0, 1)
-			local standPos = promptPos + dir * 3.2
+			-- Stand close to the prompt part: Humanoid MoveTo parks up to ~1 stud
+			-- short, and the ore model pivot can sit another 2-3 studs back, so
+			-- a 3.2-stud stand point sometimes left every pickaxe swing whiffing.
+			local standPos = promptPos + dir * 2.2
 			local flatDist = Vector2.new(promptPos.X - myHrp.Position.X, promptPos.Z - myHrp.Position.Z).Magnitude
 			local promptRange = (pr0 and tonumber(pr0.MaxActivationDistance)) or 9
-			-- Trigger only well inside the prompt radius: firing at the very edge
-			-- can start the mining state without the server landing hits.
-			local mineRange = math.clamp(promptRange - 3.0, 4.0, 7.0)
+			-- Trigger only well inside the prompt radius AND inside the pickaxe's
+			-- actual hit range: standing near the prompt edge started Mining=true
+			-- while every swing whiffed (ore never depleted, Mining stuck true).
+			local pickRange = (GameConfig.Tools and GameConfig.Tools.Pickaxe and tonumber(GameConfig.Tools.Pickaxe.Range)) or 6.5
+			local mineRange = math.clamp(math.min(promptRange - 2.0, pickRange - 2.5), 3.2, 4.2)
 
 			if flatDist > mineRange then
 				local waitDt = moveToTarget(hum, myHrp, standPos, pathState, false)
@@ -6213,11 +6210,11 @@ local function cleanup()
 		return
 	end
 	unloaded = true
+	if Timers.antiDetect and Timers.antiDetect.stop then
+		pcall(Timers.antiDetect.stop)
+	end
 	autoFarm = false
 	autoMine = false
-	if LocalPlayer:GetAttribute("Mining") == "AutoMine" then
-		LocalPlayer:SetAttribute("Mining", nil)
-	end
 	autoHpPot = false
 	autoSpPot = false
 	bindTargetHp(nil)
@@ -6696,6 +6693,9 @@ do
 			onChild(child)
 		end
 		table.insert(securityWatchConns, pg.ChildAdded:Connect(onChild))
+		-- CaptchaClient closes by destroying its ScreenGui; without this the
+		-- paused state stuck true after the dialog vanished.
+		table.insert(securityWatchConns, pg.ChildRemoved:Connect(updateSecurityCheckState))
 	end
 	hookSecurityWatch()
 	task.spawn(function()
@@ -6705,6 +6705,333 @@ do
 		end
 	end)
 end
+
+-- =========================================================================
+-- Anti-Detect / Anti-Ban (always on, hook-free)
+-- Mirrors the Headliner / Alkedion layer shape against Runegard's own
+-- detection surface (ClientPulse input/yaw telemetry + Security Check):
+--   Flag Shield   - synthesizes genuine UserInputService events through
+--                   VirtualInputManager (key taps + zero-delta mouse moves)
+--                   so ClientPulse always reports a human input cadence. No
+--                   hooks and no camera movement.
+--   Silent Guard  - effective tween speed stays under the known Security
+--                   Check trigger band, swing timing gets jitter, and the
+--                   script never writes fake attributes on LocalPlayer.
+--   Captcha Solve - reads the visible glyphs off the game's own Security
+--                   Check dialog and answers through its real TextBox +
+--                   Enter path (remote fallback) with human pacing.
+--   Panic Lockdown- Jailed=true (LocalPlayer or character) kills every
+--                   automation feature and hides the UI until cleared.
+-- State lives in Timers.antiDetect; zero new top-level locals.
+-- =========================================================================
+Timers.runAntiDetect = function(AD)
+	Timers.antiDetect = AD
+	AD.stopped = false
+	AD.panic = false
+	AD.autoLock = false
+	AD.solving = false
+	AD.captchaGaveUp = false
+	AD.solvedCount = 0
+	ENV.__RunegardAntiDetect = AD
+
+	local VIM = game:GetService("VirtualInputManager")
+	local UIS = game:GetService("UserInputService")
+	local rnd = math.random
+
+	local function stop()
+		AD.stopped = true
+		if ENV.__RunegardAntiDetect == AD then
+			ENV.__RunegardAntiDetect = nil
+		end
+	end
+	AD.stop = stop
+
+	local function sendKey(code, down)
+		pcall(function()
+			VIM:SendKeyEvent(down, code, false, game)
+		end)
+	end
+
+	local function moveMouseAt(x, y)
+		pcall(function()
+			VIM:SendMouseMoveEvent(x, y, game)
+		end)
+	end
+
+	-- Flag Shield: continuous humanized input pulse (no camera movement).
+	task.spawn(function()
+		local nextMove = os.clock() + 0.25
+		local nextKey = os.clock() + 0.9
+		while not unloaded and not AD.stopped do
+			local now = os.clock()
+			if now >= nextMove then
+				nextMove = now + 0.22 + rnd() * 0.7
+				local p = UIS:GetMouseLocation()
+				moveMouseAt(math.floor(p.X), math.floor(p.Y))
+			end
+			if now >= nextKey then
+				nextKey = now + 0.9 + rnd() * 2.4
+				sendKey(Enum.KeyCode.F13, true)
+				task.wait(0.04 + rnd() * 0.07)
+				sendKey(Enum.KeyCode.F13, false)
+			end
+			task.wait(0.05)
+		end
+	end)
+
+	-- Captcha Solver helpers.
+	local function collectCode(root)
+		local list = {}
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Name == "g" and d.Visible then
+				local t = d.Text
+				if type(t) == "string" and t ~= "" then
+					list[#list + 1] = { x = d.Position.X.Scale, ax = d.AbsolutePosition.X, t = t }
+				end
+			end
+		end
+		table.sort(list, function(a, b)
+			if a.x == b.x then
+				return a.ax < b.ax
+			end
+			return a.x < b.x
+		end)
+		local parts = {}
+		for _, item in ipairs(list) do
+			parts[#parts + 1] = item.t
+		end
+		return table.concat(parts)
+	end
+
+	local function captchaRoot()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not pg then
+			return nil
+		end
+		local sg = pg:FindFirstChild("SecurityCheck")
+		if sg and sg.Parent then
+			return sg
+		end
+		local g = securityCheckGui
+		if g and g.Parent then
+			while g and g.Parent and not g:IsA("ScreenGui") do
+				g = g.Parent
+			end
+			if g and g:IsA("ScreenGui") and g.Parent == pg then
+				return g
+			end
+		end
+		return nil
+	end
+
+	local function findTextBox(root)
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("TextBox") then
+				return d
+			end
+		end
+		return nil
+	end
+
+	local function hasWrongText(root)
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible then
+				local t = d.Text or ""
+				if string.find(t, "Wrong", 1, true) or string.find(t, "wrong", 1, true) then
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	AD.solveCaptcha = function()
+		for attempt = 1, 3 do
+			if unloaded or AD.stopped or not securityCheckActive then
+				return true
+			end
+			local root = captchaRoot()
+			if not (root and root.Parent) then
+				return true
+			end
+			local box = findTextBox(root)
+			local code = collectCode(root)
+			if not box or #code == 0 then
+				task.wait(0.35)
+			else
+				if attempt == 1 then
+					task.wait(0.85 + rnd() * 1.25)
+				elseif attempt == 2 then
+					task.wait(0.45 + rnd() * 0.55)
+					local refreshBtn = nil
+					for _, d in ipairs(root:GetDescendants()) do
+						if d:IsA("TextButton") and d.Visible and (d.Text == "New code" or d.Text == "Refresh") then
+							refreshBtn = d
+							break
+						end
+					end
+					if refreshBtn and type(firesignal) == "function" then
+						pcall(firesignal, refreshBtn.Activated)
+						task.wait(0.7 + rnd() * 0.5)
+					end
+				else
+					task.wait(0.35 + rnd() * 0.4)
+				end
+				if unloaded or AD.stopped or not securityCheckActive then
+					return true
+				end
+				root = captchaRoot()
+				if not (root and root.Parent) then
+					return true
+				end
+				box = findTextBox(root)
+				code = collectCode(root)
+				if box and #code > 0 then
+					pcall(function()
+						box:CaptureFocus()
+					end)
+					task.wait(0.12 + rnd() * 0.14)
+					box.Text = code
+					task.wait(0.32 + rnd() * 0.55)
+					sendKey(Enum.KeyCode.Return, true)
+					task.wait(0.05 + rnd() * 0.05)
+					sendKey(Enum.KeyCode.Return, false)
+					local deadline = os.clock() + 1.8
+					while os.clock() < deadline and not unloaded and not AD.stopped do
+						if not root.Parent then
+							return true
+						end
+						if not securityCheckActive then
+							return true
+						end
+						task.wait(0.08)
+					end
+				end
+			end
+			if not securityCheckActive then
+				return true
+			end
+			if root and root.Parent and hasWrongText(root) then
+				task.wait(0.25 + rnd() * 0.35)
+			end
+		end
+		-- Fallback: direct remote answer + replicate CaptchaClient close().
+		local root = captchaRoot()
+		if root and root.Parent then
+			local code = collectCode(root)
+			local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+			local ca = remotes and remotes:FindFirstChild("CaptchaAnswer")
+			if ca and ca:IsA("RemoteFunction") and #code > 0 then
+				local ok, res = pcall(function()
+					return ca:InvokeServer("answer", code)
+				end)
+				if ok and type(res) == "table" and res.done then
+					pcall(function()
+						root:Destroy()
+					end)
+					local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+					if pg then
+						for _, d in ipairs(pg:GetChildren()) do
+							if d:IsA("ScreenGui") then
+								d.Enabled = true
+							end
+						end
+					end
+					pcall(function()
+						local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+						local pm = ps and ps:FindFirstChild("PlayerModule")
+						if pm then
+							require(pm):GetControls():Enable()
+						end
+					end)
+					pcall(updateSecurityCheckState)
+					AD.solvedCount += 1
+					return true
+				end
+			end
+		end
+		return false
+	end
+
+	task.spawn(function()
+		while not unloaded and not AD.stopped do
+			task.wait(0.2)
+			if securityCheckActive and not AD.captchaGaveUp then
+				if not AD.solving then
+					AD.solving = true
+					task.spawn(function()
+						local pok, solved = pcall(AD.solveCaptcha)
+						AD.solving = false
+						if pok and solved == true then
+							AD.solvedCount += 1
+						elseif securityCheckActive and not unloaded and not AD.stopped then
+							AD.captchaGaveUp = true
+							if UI.securityBanner then
+								UI.securityBanner.Text = "SECURITY CHECK OPEN - solve it in-game (automation paused)"
+							end
+							setActionStatus("Current Action: Security Check - solve it manually!")
+						end
+					end)
+				end
+			elseif not securityCheckActive then
+				AD.captchaGaveUp = false
+			end
+		end
+	end)
+
+	-- Panic Lockdown: Jailed=true kills automation + hides UI until cleared.
+	local function jailedNow()
+		if LocalPlayer:GetAttribute("Jailed") == true then
+			return true
+		end
+		local ch = LocalPlayer.Character
+		return ch ~= nil and ch:GetAttribute("Jailed") == true
+	end
+
+	local function panicOn()
+		AD.panic = true
+		pcall(function()
+			setAutoFarm(false)
+		end)
+		pcall(function()
+			setAutoMine(false)
+		end)
+		autoSkills = false
+		autoHpPot = false
+		autoSpPot = false
+		pcall(TargetLock.Clear)
+		if UI.screenGui then
+			UI.screenGui.Enabled = false
+		end
+	end
+
+	local function panicOff()
+		AD.panic = false
+		if UI.screenGui then
+			UI.screenGui.Enabled = true
+		end
+		pcall(refreshButtons)
+		pcall(updateStatsUI)
+		pcall(setActionStatus, "Current Action: Lockdown cleared - re-enable features")
+	end
+
+	task.spawn(function()
+		while not unloaded and not AD.stopped do
+			local jailed = jailedNow()
+			if jailed and not AD.panic then
+				AD.autoLock = true
+				panicOn()
+			elseif not jailed and AD.autoLock then
+				AD.autoLock = false
+				panicOff()
+			end
+			task.wait(0.35)
+		end
+	end)
+
+	Timers.runAntiDetect = nil
+end
+Timers.runAntiDetect(Timers.antiDetect or {})
 
 -- Initialize
 seedKnownEnemies()
