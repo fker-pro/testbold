@@ -153,7 +153,45 @@ table.sort(oreTypes, function(a, b)
 end)
 
 -- Config & State
-local CONFIG_FILE = "fker_runegard_cfg.json"
+-- All saves live under the FKER/ folder in the executor workspace. Packed into one
+-- local table to stay under the 200-local register limit on mobile executors.
+local FKER = {
+	dir = "FKER",
+	cfg = "FKER/fker_runegard_cfg.json",
+	profiles = "FKER/fker_runegard_profiles.json",
+}
+function FKER.ensure()
+	if type(makefolder) == "function" then
+		pcall(makefolder, FKER.dir)
+	end
+	-- Old embedded badge PNG is no longer generated; clean up any leftover copy.
+	if type(delfile) == "function" then
+		pcall(delfile, "fker_runegard_badge.png")
+		pcall(delfile, "FKER/fker_runegard_badge.png")
+	end
+end
+function FKER.migrate(oldPath: string, newPath: string)
+	if type(isfile) ~= "function" or type(readfile) ~= "function" or type(writefile) ~= "function" then
+		return
+	end
+	local okNew, existsNew = pcall(isfile, newPath)
+	if okNew and existsNew then
+		return
+	end
+	local okOld, existsOld = pcall(isfile, oldPath)
+	if not (okOld and existsOld) then
+		return
+	end
+	local okR, data = pcall(readfile, oldPath)
+	if okR and type(data) == "string" then
+		local okW = pcall(writefile, newPath, data)
+		if okW and type(delfile) == "function" then
+			pcall(delfile, oldPath)
+		end
+	end
+end
+FKER.ensure()
+FKER.migrate("fker_runegard_cfg.json", FKER.cfg)
 local LEGACY_PCT_STEPS = { 30, 50, 70 } -- old cycle-button config only, for migration
 local MOVE_MODES = { "Walk", "Tween" }
 local TWEEN_MIN_SPEED, TWEEN_MAX_SPEED = 16, 80
@@ -475,11 +513,13 @@ local function saveConfig(force: boolean?)
 		currentHeight = currentHeight,
 		profileName = Timers.profileSelected,
 		autoLoadConfig = Timers.autoLoadConfig,
+		pendingHop = Timers.hopResumePending == true,
 		shopTravelMode = ShopSys.travelMode,
 	}
 	local ok, json = pcall(HttpService.JSONEncode, HttpService, data)
 	if ok and type(json) == "string" then
-		pcall(writefile, CONFIG_FILE, json)
+		FKER.ensure()
+		pcall(writefile, FKER.cfg, json)
 	end
 end
 
@@ -487,17 +527,22 @@ local function loadConfig()
 	if type(isfile) ~= "function" or type(readfile) ~= "function" then
 		return
 	end
-	local existsOk, exists = pcall(isfile, CONFIG_FILE)
+	local existsOk, exists = pcall(isfile, FKER.cfg)
 	if not (existsOk and exists) then
 		return
 	end
-	local readOk, raw = pcall(readfile, CONFIG_FILE)
+	local readOk, raw = pcall(readfile, FKER.cfg)
 	if not (readOk and type(raw) == "string" and raw ~= "") then
 		return
 	end
 	local decOk, cfg = pcall(HttpService.JSONDecode, HttpService, raw)
 	if not (decOk and type(cfg) == "table") then
 		return
+	end
+	-- Set by hopToAnotherServer right before a server switch: keep the live
+	-- multi-boss selection from cfg instead of letting auto-load profile overwrite it.
+	if cfg.pendingHop == true then
+		Timers.hopResume = true
 	end
 	if cfg.autoSaveEnabled == false then
 		autoSaveEnabled = false
@@ -600,14 +645,11 @@ local function getMonsterDisplayName(model: Instance): string
 end
 
 local function getPortalVortexPos(portal: Instance): Vector3
-	-- VortexFx is nested under the portal's Vortex folder; search descendants so the
-	-- walk target lands on the actual vortex disc instead of the portal pivot.
-	local vortex = portal:FindFirstChild("VortexFx") or portal:FindFirstChild("VortexFx", true)
+	-- Walk into the portal's center at humanoid-root height. Targeting the
+	-- VortexFx disc stopped just short of the trigger volume (Humanoid:MoveTo
+	-- deadzone), which left Auto Battle stuck at the portal forever.
 	local pivotPos = portal:GetPivot().Position
-	if vortex and vortex:IsA("BasePart") then
-		return Vector3.new(vortex.Position.X, pivotPos.Y, vortex.Position.Z)
-	end
-	return pivotPos
+	return Vector3.new(pivotPos.X, pivotPos.Y + 7, pivotPos.Z)
 end
 
 local function resolvePortalWalkPos(pos: Vector3): Vector3
@@ -681,41 +723,108 @@ local function getPortalBetweenZones(fromZone: string, toZone: string): Vector3?
 	return nil
 end
 
+function Timers.bossSpawnPos(enemyName: string, worldZone: string): Vector3?
+	Timers.bossSpawnCache = Timers.bossSpawnCache or {}
+	local cached = Timers.bossSpawnCache[enemyName]
+	if typeof(cached) == "Vector3" then
+		return cached
+	end
+	local wi = nil
+	if LootRequestsClient and type(LootRequestsClient.WorldIndex) == "function" then
+		local ok, res = pcall(LootRequestsClient.WorldIndex)
+		if ok and type(res) == "table" then
+			wi = res
+		end
+	end
+	if not wi then
+		local rawWi = ReplicatedStorage:GetAttribute("WorldIndex")
+		if type(rawWi) == "string" and rawWi ~= "" then
+			local ok, decoded = pcall(HttpService.JSONDecode, HttpService, rawWi)
+			if ok and type(decoded) == "table" then
+				wi = decoded
+			end
+		end
+	end
+	if type(wi) == "table" and type(wi.mobs) == "table" then
+		for _, entry in ipairs(wi.mobs) do
+			if type(entry) == "table" and entry.k ~= "TrainingDummy" then
+				local cfg = GameConfig.Monsters and GameConfig.Monsters[entry.k]
+				local dispName = tostring(entry.n or (cfg and cfg.DisplayName) or entry.k)
+				if dispName == enemyName and (worldZone == nil or entry.zone == worldZone) then
+					local pos = Vector3.new(tonumber(entry.x) or 0, tonumber(entry.y) or 0, tonumber(entry.z) or 0)
+					Timers.bossSpawnCache[enemyName] = pos
+					return pos
+				end
+			end
+		end
+	end
+	return nil
+end
+
 local function isBossKnownDead(enemyName: string, currentZone: string): boolean
 	local info = knownEnemyMap[enemyName]
 	if not (info and info.Boss) then
 		return false
 	end
 
-	-- Authoritative server-wide boss timer from ReplicatedStorage.BossTimers
-	local bossTimers = ReplicatedStorage:FindFirstChild("BossTimers")
-	if bossTimers and info.Key then
-		local attr = bossTimers:GetAttribute(info.Key)
-		if type(attr) == "number" then
-			if attr <= 0 then
-				return false -- Alive now
-			end
-			if workspace:GetServerTimeNow() < attr then
-				return true -- On respawn timer
-			end
-		end
-	end
-
 	local mf = getMonstersFolder()
+	Timers.bossAbsentSince = Timers.bossAbsentSince or {}
+	Timers.bossDeadOnJob = Timers.bossDeadOnJob or {}
+	local absenceKey = tostring(info.Key or enemyName) .. "@" .. tostring(game.JobId)
+	-- A living model in the world always wins over timers: never skip an alive boss.
 	if mf then
 		for _, m in ipairs(mf:GetChildren()) do
 			if getMonsterDisplayName(m) == enemyName and isAliveMonster(m) then
 				bossDeadUntil[enemyName] = nil
+				Timers.bossAbsentSince[absenceKey] = nil
+				Timers.bossDeadOnJob[absenceKey] = nil
 				return false
 			end
 		end
 	end
+	-- Authoritative server-wide boss timer from ReplicatedStorage.BossTimers
+	local bossTimers = ReplicatedStorage:FindFirstChild("BossTimers")
+	local attr = bossTimers and info.Key and bossTimers:GetAttribute(info.Key) or nil
+	if type(attr) == "number" and attr > 0 and workspace:GetServerTimeNow() < attr then
+		return true -- On respawn timer
+	end
+	-- Local kill timer counts even when BossTimers attr hasn't updated to a future value yet.
 	local deadUntil = bossDeadUntil[enemyName]
 	if deadUntil and os.clock() < deadUntil then
 		return true
 	end
-	if currentZone == info.WorldZone then
+	-- Remember a dead boss for this server job after we leave its zone, so a
+	-- multi-boss selection routes to the next living boss instead of bouncing.
+	if Timers.bossDeadOnJob[absenceKey] then
 		return true
+	end
+	-- Some servers leave the timer at 0 while the boss model never spawns at all.
+	-- Only count absence while standing AT the boss spawn point (WorldIndex) with
+	-- no living model; a 4s zone-wide timer marked bosses dead while still walking
+	-- to the spawn or during streaming, which hopped away from alive bosses.
+	if currentZone == info.WorldZone then
+		local spawnPos = Timers.bossSpawnPos(enemyName, info.WorldZone)
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if spawnPos and hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
+			local flatDist = Vector2.new(spawnPos.X - hrp.Position.X, spawnPos.Z - hrp.Position.Z).Magnitude
+			if flatDist <= 45 then
+				local since = Timers.bossAbsentSince[absenceKey]
+				if not since then
+					Timers.bossAbsentSince[absenceKey] = os.clock()
+					return false
+				end
+				if (os.clock() - since) >= 6 then
+					Timers.bossDeadOnJob[absenceKey] = true
+					return true
+				end
+			else
+				Timers.bossAbsentSince[absenceKey] = nil
+			end
+		end
+	else
+		Timers.bossAbsentSince[absenceKey] = nil
 	end
 	return false
 end
@@ -776,6 +885,9 @@ end
 
 -- Server hop for dead bosses (Auto Battle toggle, saved as autoHopDeadBoss).
 local function selectedDeadBossName(currentZone: string): string?
+	if not Timers.selectedBossTimersReady() then
+		return nil
+	end
 	local foundSelected, allDead = false, true
 	local firstName: string? = nil
 	for enemyName, enabled in pairs(selectedEnemies) do
@@ -797,6 +909,355 @@ local function selectedDeadBossName(currentZone: string): string?
 	return nil
 end
 
+
+function Timers.fmtDur(sec: number): string
+	sec = math.max(0, math.floor((tonumber(sec) or 0) + 0.5))
+	local h = math.floor(sec / 3600)
+	local m = math.floor((sec % 3600) / 60)
+	local s = sec % 60
+	if h > 0 then
+		return string.format("%dh %dm %ds", h, m, s)
+	elseif m > 0 then
+		return string.format("%dm %ds", m, s)
+	end
+	return string.format("%ds", s)
+end
+
+function Timers.fmtClock(epoch: number): string
+	return os.date("%H:%M:%S", math.max(0, math.floor(epoch)))
+end
+
+function Timers.serverLabel(jobId: string?, name: string?): string
+	local jid = tostring(jobId or game.JobId or "")
+	local nm = name
+	if (not nm or nm == "") and jid == tostring(game.JobId) then
+		nm = Timers.hopServerName
+	end
+	if nm and nm ~= "" then
+		return nm
+	end
+	return "Server"
+end
+
+function Timers.bossRespawnAt(bossName: string): (number?, boolean?)
+	local info = knownEnemyMap[bossName]
+	local key = info and info.Key or bossName
+	local bt = ReplicatedStorage:FindFirstChild("BossTimers")
+	local attr = bt and bt:GetAttribute(key)
+	local nowServer = workspace:GetServerTimeNow()
+	if type(attr) == "number" and attr > 0 and nowServer < attr then
+		return attr, true
+	end
+	local deadUntil = bossDeadUntil[bossName]
+	if deadUntil then
+		local remaining = deadUntil - os.clock()
+		if remaining > 0 then
+			return nowServer + remaining, false
+		end
+	end
+	return nil, false
+end
+
+function Timers.bossModelAlive(bossName: string): boolean
+	local mf = getMonstersFolder()
+	if mf then
+		for _, m in ipairs(mf:GetChildren()) do
+			if getMonsterDisplayName(m) == bossName and isAliveMonster(m) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function Timers.bossSummaryLine(bossName: string): string
+	local nowServer = workspace:GetServerTimeNow()
+	local respawnAt = Timers.bossRespawnAt(bossName)
+	if respawnAt and respawnAt > nowServer then
+		return string.format("%s DEAD | respawn %s (in %s)", bossName, Timers.fmtClock(respawnAt), Timers.fmtDur(respawnAt - nowServer))
+	end
+	if Timers.bossModelAlive(bossName) then
+		return string.format("%s ALIVE", bossName)
+	end
+	local info = knownEnemyMap[bossName]
+	local bossKey = info and info.Key or bossName
+	local bt2 = ReplicatedStorage:FindFirstChild("BossTimers")
+	local attr = bt2 and bt2:GetAttribute(bossKey)
+	if type(attr) == "number" and attr <= 0 then
+		return string.format("%s ALIVE (timer 0)", bossName)
+	end
+	local zone = tostring(LocalPlayer:GetAttribute("Zone") or "?")
+	if info and info.Boss and info.WorldZone == zone then
+		local eta = nowServer + ((info and info.Respawn) or 900)
+		return string.format("%s DEAD (no timer) | est. respawn %s (in %s)", bossName, Timers.fmtClock(eta), Timers.fmtDur(eta - nowServer))
+	end
+	return string.format("%s status unknown (not in %s)", bossName, tostring(info and info.WorldZone or "zone"))
+end
+
+function Timers.selectedBossesSummary(): string
+	local parts = {}
+	for enemyName, enabled in pairs(selectedEnemies) do
+		local info = knownEnemyMap[enemyName]
+		if enabled and info and info.Boss then
+			parts[#parts + 1] = Timers.bossSummaryLine(enemyName)
+		end
+	end
+	table.sort(parts)
+	if #parts == 0 then
+		return "no boss selected"
+	end
+	return table.concat(parts, "; ")
+end
+
+function Timers.loadHopLog()
+	if Timers.hopLogLoaded then
+		return
+	end
+	Timers.hopLogLoaded = true
+	Timers.hopLogLines = {}
+end
+
+function Timers.refreshHopLogUI()
+	local lbl = Timers.hopRecordLabel
+	if not lbl then
+		return
+	end
+	local lines = Timers.hopLogLines or {}
+	local shown = {}
+	local first = math.max(1, #lines - 7)
+	for i = first, #lines do
+		-- Hide raw 8-char server job IDs from the on-screen record.
+		shown[#shown + 1] = (tostring(lines[i]):gsub("%s*%[[0-9a-fA-F]+%]", ""))
+	end
+	if #shown == 0 then
+		shown[1] = "No server hop records yet."
+	end
+	pcall(function()
+		lbl.Text = table.concat(shown, "\n")
+	end)
+end
+
+function Timers.addHopRecord(line: string)
+	Timers.loadHopLog()
+	local lines = Timers.hopLogLines
+	if not lines then
+		lines = {}
+		Timers.hopLogLines = lines
+	end
+	lines[#lines + 1] = string.format("[%s] %s", os.date("%H:%M:%S"), line)
+	while #lines > 300 do
+		table.remove(lines, 1)
+	end
+	Timers.refreshHopLogUI()
+	print("[FKER HOP] " .. line)
+end
+
+function Timers.logDeadBossDetected(bossName: string)
+	local key = tostring(game.JobId) .. "|dead|" .. bossName
+	if Timers.lastDeadDetectKey == key then
+		return
+	end
+	Timers.lastDeadDetectKey = key
+	local nowServer = workspace:GetServerTimeNow()
+	local respawnAt = Timers.bossRespawnAt(bossName)
+	if respawnAt and respawnAt > nowServer then
+		Timers.addHopRecord(string.format("DEAD %s on %s | respawn %s (in %s)", bossName, Timers.serverLabel(game.JobId), Timers.fmtClock(respawnAt), Timers.fmtDur(respawnAt - nowServer)))
+	else
+		Timers.addHopRecord(string.format("DEAD %s on %s | respawn timer unknown", bossName, Timers.serverLabel(game.JobId)))
+	end
+end
+
+function Timers.recordBossKilled(bossName: string)
+	if next(selectedEnemies) ~= nil and not selectedEnemies[bossName] then
+		return
+	end
+	local info = knownEnemyMap[bossName]
+	local nowServer = workspace:GetServerTimeNow()
+	local key = info and info.Key or bossName
+	local bt = ReplicatedStorage:FindFirstChild("BossTimers")
+	local attr = bt and bt:GetAttribute(key)
+	local fromServer = type(attr) == "number" and attr > nowServer
+	local respawnAt = fromServer and attr or Timers.bossRespawnAt(bossName)
+	if not respawnAt or respawnAt <= nowServer then
+		local delay = (info and info.Respawn) or 900
+		respawnAt = nowServer + delay
+		if not (bossDeadUntil[bossName] and bossDeadUntil[bossName] > os.clock()) then
+			bossDeadUntil[bossName] = os.clock() + delay
+		end
+	end
+	local recKey = tostring(game.JobId) .. "|kill|" .. bossName .. "|" .. tostring(math.floor(respawnAt))
+	Timers.bossDeadOnJob = Timers.bossDeadOnJob or {}
+	Timers.bossDeadOnJob[tostring(key) .. "@" .. tostring(game.JobId)] = true
+	if Timers.lastKillRecordKey == recKey then
+		return
+	end
+	Timers.lastKillRecordKey = recKey
+	local label = fromServer and "server respawn" or "est. respawn"
+	Timers.addHopRecord(string.format("KILLED %s on %s | %s %s (in %s)", bossName, Timers.serverLabel(game.JobId), label, Timers.fmtClock(respawnAt), Timers.fmtDur(respawnAt - nowServer)))
+	if not fromServer then
+		task.spawn(function()
+			task.wait(0.7)
+			local bt2 = ReplicatedStorage:FindFirstChild("BossTimers")
+			local attr2 = bt2 and bt2:GetAttribute(key)
+			local ns = workspace:GetServerTimeNow()
+			if type(attr2) == "number" and attr2 > ns and math.abs(attr2 - respawnAt) >= 1 then
+				Timers.addHopRecord(string.format("RESPAWN SYNCED %s on %s | server respawn %s (in %s)", bossName, Timers.serverLabel(game.JobId), Timers.fmtClock(attr2), Timers.fmtDur(attr2 - ns)))
+			end
+		end)
+	end
+end
+
+function Timers.hopHoldMove(hum: Humanoid, hrp: BasePart)
+	if Timers.hopRetreatPos and os.clock() < (Timers.hopRetreatUntil or 0) then
+		hum:MoveTo(Timers.hopRetreatPos)
+	else
+		hum:MoveTo(hrp.Position)
+	end
+end
+
+function Timers.startHopRetreat(hum: Humanoid, hrp: BasePart)
+	local myPos = hrp.Position
+	local nearestPos: Vector3? = nil
+	local nearestDist = 80
+	local mf = getMonstersFolder()
+	if mf then
+		for _, m in ipairs(mf:GetChildren()) do
+			if isAliveMonster(m) then
+				local root = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("RootPart")
+				local pos = root and root.Position or m:GetPivot().Position
+				local dist = Vector2.new(pos.X - myPos.X, pos.Z - myPos.Z).Magnitude
+				if dist < nearestDist then
+					nearestDist = dist
+					nearestPos = pos
+				end
+			end
+		end
+	end
+	local dir: Vector3
+	if nearestPos and nearestDist > 0.2 then
+		dir = Vector3.new(myPos.X - nearestPos.X, 0, myPos.Z - nearestPos.Z)
+		if dir.Magnitude > 0.1 then
+			dir = dir.Unit
+		else
+			dir = Vector3.new(1, 0, 0)
+		end
+	else
+		local look = hrp.CFrame.LookVector
+		dir = Vector3.new(look.X, 0, look.Z)
+		if dir.Magnitude > 0.1 then
+			dir = dir.Unit
+		else
+			dir = Vector3.new(1, 0, 0)
+		end
+	end
+	local target = myPos + dir * 32
+	Timers.hopRetreatPos = target
+	Timers.hopRetreatUntil = os.clock() + 2.2
+	hum:MoveTo(target)
+end
+
+function Timers.selectedBossTimersReady(): boolean
+	local bt = ReplicatedStorage:FindFirstChild("BossTimers")
+	if not bt then
+		return false
+	end
+	for enemyName, enabled in pairs(selectedEnemies) do
+		if enabled then
+			local info = knownEnemyMap[enemyName]
+			if info and info.Boss then
+				local attr = bt:GetAttribute(info.Key or enemyName)
+				if attr == nil then
+					return false
+				end
+			end
+		end
+	end
+	return true
+end
+
+-- Jobs that rejected/failed a hop or never teleported. Skip them for a while so
+-- the picker never loops on a closed or restricted server.
+function Timers.markBadHopJob(jobId: string?, reason: string?)
+	if type(jobId) ~= "string" or jobId == "" then
+		return
+	end
+	Timers.badHopJobs = Timers.badHopJobs or {}
+	Timers.badHopJobs[jobId] = os.clock()
+	if reason and Timers.addHopRecord then
+		local failKey = tostring(jobId) .. "|" .. tostring(reason)
+		if Timers.lastBadJobKey ~= failKey then
+			Timers.lastBadJobKey = failKey
+			Timers.addHopRecord(string.format("SKIP SERVER %s | %s", Timers.serverLabel(jobId), tostring(reason)))
+		end
+	end
+end
+
+function Timers.isBadHopJob(jobId: string): boolean
+	Timers.badHopJobs = Timers.badHopJobs or {}
+	local at = Timers.badHopJobs[jobId]
+	if not at then
+		return false
+	end
+	if (os.clock() - at) > 90 then
+		Timers.badHopJobs[jobId] = nil
+		return false
+	end
+	return true
+end
+
+function Timers.pollHopInProgress(hum: Humanoid, hrp: BasePart): boolean
+	if not Timers.hopInProgress then
+		return false
+	end
+	local nowC = os.clock()
+	if Timers.hopAccepted then
+		local waited = nowC - (Timers.hopAcceptedAt or Timers.hopRequestedAt or nowC)
+		if waited > 22 then
+			Timers.markBadHopJob(Timers.hopTargetJob, "no teleport after hop accepted")
+			Timers.addHopRecord(string.format("HOP TIMEOUT -> %s | timer expired, skipping server", tostring(Timers.hopTargetLabel or "another server")))
+			Timers.hopInProgress = false
+			Timers.hopAccepted = false
+			Timers.nextBossHopAt = nowC + 1
+			return false
+		end
+		setActionStatus("Current Action: Hopping to " .. tostring(Timers.hopTargetLabel or "another server") .. "...")
+		Timers.hopHoldMove(hum, hrp)
+		return true
+	end
+	if (nowC - (Timers.hopRequestedAt or nowC)) > 8 then
+		Timers.hopInProgress = false
+		Timers.nextBossHopAt = nowC + 1
+		return false
+	end
+	Timers.hopHoldMove(hum, hrp)
+	return true
+end
+
+function Timers.resolveCurrentServerName(): string?
+	local slr = ReplicatedStorage:FindFirstChild("ServerListRemotes")
+	local listRF = slr and slr:FindFirstChild("List")
+	if not (listRF and listRF:IsA("RemoteFunction")) then
+		return nil
+	end
+	local ok, res = pcall(function()
+		return listRF:InvokeServer()
+	end)
+	if not (ok and type(res) == "table" and type(res.rows) == "table") then
+		return nil
+	end
+	local myJob = game.JobId
+	for _, row in ipairs(res.rows) do
+		if type(row) == "table" and row.j == myJob then
+			local nm = type(row.n) == "string" and row.n or nil
+			if nm and nm ~= "" then
+				Timers.hopServerName = nm
+			end
+			return nm
+		end
+	end
+	return nil
+end
+
 local function pickHopServer(): (string?, string?)
 	local slr = ReplicatedStorage:FindFirstChild("ServerListRemotes")
 	local listRF = slr and slr:FindFirstChild("List")
@@ -814,6 +1275,9 @@ local function pickHopServer(): (string?, string?)
 	for _, row in ipairs(res.rows) do
 		if type(row) == "table" and row.j == myJob then
 			myCountry = row.cc
+			if type(row.n) == "string" and row.n ~= "" then
+				Timers.hopServerName = row.n
+			end
 			break
 		end
 	end
@@ -824,7 +1288,7 @@ local function pickHopServer(): (string?, string?)
 		if type(row) == "table" and type(row.j) == "string" and row.j ~= "" and row.j ~= myJob then
 			local players = tonumber(row.p) or 0
 			local maxPlayers = tonumber(row.m) or 20
-			if players < maxPlayers then
+			if players < maxPlayers and not Timers.isBadHopJob(row.j) then
 				local score = players + ((myCountry and row.cc ~= myCountry) and 1000 or 0)
 				if score < bestScore then
 					bestScore = score
@@ -845,14 +1309,20 @@ local function hopToAnotherServer(bossName: string): boolean
 	if Timers.hopInProgress then
 		return true
 	end
+	Timers.logDeadBossDetected(bossName)
+	local nowClock = os.clock()
+	if nowClock < (Timers.hopRetreatUntil or 0) then
+		setActionStatus("Current Action: Breaking combat before hop...")
+		return false
+	end
 	if now < (Timers.nextBossHopAt or 0) then
 		return false
 	end
 	local slr = ReplicatedStorage:FindFirstChild("ServerListRemotes")
 	local hopRF = slr and slr:FindFirstChild("Hop")
 	if not (hopRF and hopRF:IsA("RemoteFunction")) then
-		Timers.nextBossHopAt = now + 15
-		setActionStatus("Current Action: Boss dead - server list unavailable.")
+		Timers.nextBossHopAt = now + 1.5
+		setActionStatus("Current Action: Boss dead - server list unavailable. Retrying...")
 		return false
 	end
 	Timers.hopInProgress = true
@@ -860,22 +1330,112 @@ local function hopToAnotherServer(bossName: string): boolean
 	local jobId, serverName = pickHopServer()
 	if not jobId then
 		Timers.hopInProgress = false
-		Timers.nextBossHopAt = now + 15
+		Timers.nextBossHopAt = now + 1.5
 		setActionStatus("Current Action: Boss dead - no other server found, retrying...")
 		return false
 	end
-	setActionStatus(string.format("Current Action: %s dead - hopping to %s...", bossName, serverName or "another server"))
+	local fromLabel = Timers.serverLabel(game.JobId)
+	local toLabel = Timers.serverLabel(jobId, serverName)
+	local nowServer = workspace:GetServerTimeNow()
+	local respawnAt = Timers.bossRespawnAt(bossName)
+	local respawnTxt = (respawnAt and respawnAt > nowServer) and string.format(" | respawn %s (in %s)", Timers.fmtClock(respawnAt), Timers.fmtDur(respawnAt - nowServer)) or ""
+	local hopLogKey = tostring(game.JobId) .. "|" .. tostring(jobId) .. "|" .. tostring(bossName) .. "|" .. tostring(math.floor(respawnAt or 0))
+	if Timers.lastHopLogKey ~= hopLogKey or (nowClock - (Timers.lastHopLogAt or 0)) > 5 then
+		Timers.lastHopLogKey = hopLogKey
+		Timers.lastHopLogAt = nowClock
+		Timers.addHopRecord(string.format("HOPPING %s -> %s | %s dead%s", fromLabel, toLabel, bossName, respawnTxt))
+	end
+	setActionStatus(string.format("Current Action: %s dead - hopping to %s...", bossName, serverName or toLabel))
+	Timers.hopTargetLabel = toLabel
+	Timers.hopTargetJob = jobId
+	Timers.hopAccepted = false
 	saveConfig(true)
 	local ok, res = pcall(function()
 		return hopRF:InvokeServer(jobId)
 	end)
-	if ok and res ~= false then
+	local accepted = false
+	local rejectMsg = nil
+	if ok then
+		if type(res) == "table" then
+			if res.ok == false then
+				rejectMsg = tostring(res.msg or res.error or "server rejected hop")
+			else
+				accepted = true
+			end
+		elseif res == true then
+			accepted = true
+		else
+			rejectMsg = tostring(res or "no response")
+		end
+	else
+		rejectMsg = tostring(res)
+	end
+	if accepted then
+		Timers.hopAccepted = true
+		Timers.hopAcceptedAt = os.clock()
+		Timers.hopInProgress = true
 		Timers.nextBossHopAt = os.clock() + 30
+		Timers.hopRejectMsg = nil
+		Timers.hopRetreatUntil = 0
+		Timers.hopRetreatPos = nil
+		Timers.lastHopSentKey = tostring(game.JobId) .. "|" .. tostring(jobId)
+		Timers.hopResumePending = true
+		saveConfig(true)
+		Timers.addHopRecord(string.format("HOP SENT -> %s | waiting for teleport", toLabel))
 		return true
 	end
+	local msg = rejectMsg or "server rejected hop"
+	local lower = string.lower(msg)
+	local isFight = string.find(lower, "fight", 1, true) ~= nil
+	local isMoment = string.find(lower, "wait a moment", 1, true) ~= nil
+	-- Account-wide server-switch cooldown ("You can change servers again in 36 s."):
+	-- wait the reported duration, never blacklist the target or hammer Hop.
+	local isCooldown = string.find(lower, "change servers again", 1, true) ~= nil
+		or string.find(lower, "too many", 1, true) ~= nil
+	-- Anything that is not a transient combat/cooldown refusal means the target
+	-- itself is closed, restricted, full, or gone: skip it instead of retrying.
+	local isBadTarget = (not isFight) and (not isMoment) and (not isCooldown)
+	local waitSec = 1.5
+	if isFight then
+		waitSec = 3
+	elseif isCooldown then
+		local cd = tonumber(string.match(lower, "in (%d+)%s*s")) or tonumber(string.match(lower, "(%d+)")) or 20
+		waitSec = cd + 0.8
+	elseif isMoment then
+		waitSec = 1
+	elseif isBadTarget then
+		waitSec = 0.4
+		Timers.markBadHopJob(jobId, msg)
+	end
 	Timers.hopInProgress = false
-	Timers.nextBossHopAt = os.clock() + 15
-	setActionStatus("Current Action: Server hop failed - retrying...")
+	Timers.hopAccepted = false
+	Timers.hopRejectMsg = msg
+	Timers.nextBossHopAt = os.clock() + waitSec
+	if isFight then
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local hrp = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+		if hum and hrp then
+			pcall(Timers.startHopRetreat, hum, hrp)
+		end
+		Timers.nextBossHopAt = math.max(Timers.nextBossHopAt, (Timers.hopRetreatUntil or 0) + 0.2)
+	end
+	if isFight then
+		setActionStatus("Current Action: In combat - breaking off before hop...")
+	elseif isCooldown then
+		setActionStatus(string.format("Current Action: Hop cooldown - retrying in %ds", math.ceil(waitSec)))
+	elseif isBadTarget then
+		setActionStatus("Current Action: Skipping bad server - " .. msg .. " - looking for another...")
+	else
+		setActionStatus("Current Action: Hop rejected - " .. msg .. " - retrying...")
+	end
+	local failKey = tostring(game.JobId) .. "|" .. toLabel .. "|" .. msg
+	local lastAt = Timers.lastHopFailAt or 0
+	if Timers.lastHopFailKey ~= failKey or (os.clock() - lastAt) > 5 then
+		Timers.lastHopFailKey = failKey
+		Timers.lastHopFailAt = os.clock()
+		Timers.addHopRecord(string.format("HOP FAILED -> %s | %s | retry in %.1fs", toLabel, msg, waitSec))
+	end
 	return false
 end
 
@@ -1350,7 +1910,7 @@ local function moveToTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state
 
 	-- Hard watchdog (all modes): if we still haven't moved after recovery cycles,
 	-- drop everything stale and jump straight at the real destination.
-	-- NOTE: do not reset progressAt here â€” that masked the timeout and looped forever.
+	-- NOTE: do not reset progressAt here Ã¢â‚¬â€ that masked the timeout and looped forever.
 	if destFlatDist > 6 and state.progressAt and now - state.progressAt > 4.5 then
 		state.waypoints = nil
 		state.lastPathAt = 0
@@ -1387,7 +1947,7 @@ local function moveToTarget(hum: Humanoid, myHrp: BasePart, dest: Vector3, state
 
 	-- Tween: smooth per-frame interpolation toward the step destination.
 	-- Speed is adjustable per feature (Farm/Mine boxes) and eased (ramp up/down)
-	-- so velocity never spikes instantly â€” sudden high speed is what trips the
+	-- so velocity never spikes instantly Ã¢â‚¬â€ sudden high speed is what trips the
 	-- Security Check. Hard cap = TWEEN_MAX_SPEED.
 	local dt = 1 / 60
 	local targetSpeed = clampTweenSpeed(autoMine and mineTweenSpeed or farmTweenSpeed)
@@ -1494,7 +2054,7 @@ local function scheduleInventoryRefresh()
 end
 
 -- =========================================================================
--- Shop (Remote Buy / Sell) — logic helpers
+-- Shop (Remote Buy / Sell) â€” logic helpers
 -- =========================================================================
 do
 	local SHOP_KEYS = { "ItemShop", "WeaponShop", "Blacksmith" }
@@ -3270,6 +3830,9 @@ local function bindTargetHp(target: Model?)
 					local info = knownEnemyMap[tName]
 					if info and info.Boss then
 						bossDeadUntil[tName] = os.clock() + (info.Respawn or 900)
+						if Timers.recordBossKilled then
+							Timers.recordBossKilled(tName)
+						end
 					end
 				end
 				if updateStatsUI then
@@ -3609,10 +4172,10 @@ do
 	logoImage.ImageTransparency = 1
 	logoImage.ScaleType = Enum.ScaleType.Crop
 	logoImage.Parent = logoBadge
-	-- Embedded badge image (your circle artwork, 128x128 PNG, transparency preserved).
-	-- Decoded at runtime so the single .luau file stays self-contained on PC + Android.
-	local LOGO_B64 = "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAB6xklEQVR42uz9d5ClV3reCf7OOZ+7Pm96n+U9gCq4BhptgGaTTTa7SVFUQ+JShgopRiNqQpTIoSY0G1ppdmdWK3FjIjQxszMhzexKGsqhKYpUk91sCzTbw5sCyle6Sp/Xu8+dc/aP72ZWAY12ZFOidicRXwAok3nvPe95zfM+7/MK/hP7stYKQAICgRYI+47fL3RWNhdSI0+E8eCMn/eWglLhaGO/PiOlGPE8r9Ss14pf//3f56Mf/1iQaCssJtRYo4TqA20hRMNatn3PXW7Ua2vtWu36ufvvv97a3l6funCh+7afB+K5Z59VTz75pAWMEG9/PX/cv8R/YoeOEELf+3tbV64ccXO5h13fv2SQj3S77VNSyGnPzfmFQoHcWJmw1iLs9HACHynhG1/9feYW55mdmacXhUgpEEIihEBKiZIKIQV5P2D19i0cKamMj0WpTrYR8irYVxDqZdfzXqjOzKy87bU+84ziE5/gPxVjcP6YH7wEpBAiBTSA3doq7Gv9mK/cj65cv/7BxNjzIyPlICjmQSiQFuV7xJGxqpQ3nWaLxva2KBSKCKvF/u4uo8WSmJmZZZBECCFwlIsxBmO0TdMUKYS1Qtg0Ttjd2+PI4qLEWt91vSXP95ccx/mINoZurxvt3Lp1+a3nX37u4uOPfGakm/uWuDB16CGeffZZ58knnzRCCPN/GMAPdvDqntturLVemqY/YuPkZ/f2az8aBMGiYwWOdMmXSjQ6XT3qedZ1hCiOVAVSiHxJCWOM6jQaCEfgBS6pTmm3mkzNzODlC/TrdZSj8PM+rUaLfC4vBAIjrEAb9ut79Pt9iqUiiTUWY2yn07USYQ1GKKX8QrHwUCGff8gv5H+lX2Dt8te+9vkjC0d/o9Cuf0lcuBAfGvInPynE00/rP26ftfzjdvDWWiGE0EIIHVp7KtH6vzPGvOFI9WmB+EtCyMUkSszqzeXU83xjlWODfEF5ft6xUimkkgIppBBE/S5pGpMr5JCuolVvIoRkbGkBZ6SMVy4xMlolikLCJMIr5CmNj2G1oJfGbC6vkkciPAfH94RUjnR8XyXgSCGU1cYOwsgMkiiNrDYq8BZ9z/tL+ULwmdu98PW111//78JW65QQwoinn9bWWvHMM8+o/8MDvMvBSyn1QXwfDJIPBYHzVw18XErpA+xv75o4ioy0yMBKORj05cTccRJrKBQKWfy2AqEkURShjCDsDRBKEhTzJKGm02wzfWQBv1QkMTAyMUHYajLo99HWki+XCHt9kihh0O+w/vy3eOjJpzCA8jxIDEEpj+m2cY1ECimssEJ6rnQDnygMTbfRMt14IPPl3Gkp5H8dh/1frm+s/Y5U6h8LIT4PaGut4JOflH8cPIL8jx3jrbVSCKGttTQ2Nn6mtb39bBA4XwT+VLte8+NwkNb394zWsZTCOp7nyF63g+M5BPkAV0kcJRj0+wgp6XW71Pf2ifshOknJ5wq4yqNRr+HnfManp7CAKwRpHNPr9Ol1eoyMjCCEoN1oAYa1r34V29hiZH4SbSwy8yvkgjzj41OUJyYoTYxjUo3n+QR+QBzHUkjpSCGldD2zvb2baq2DQr7wpzzX+1x7Z/vZV770pZ8UQljx9NP6mWeeUcM85/+/PMBBVn9445vND+sw/nuu7z3hFQsYndrd7W1jUy1dqRyTJAhjEdbiKsnq3g6V6giJTvB9j3ajQTxIiAch3V6XwPXQSYLAks8HhP0e3VaL+cVFrJK09uu4yiFOU0yqScKQarlKp9FCCNi+/iZO1ODShz6ACAKkkggEQggQAoxFiOz/o36I63kozyPq93FcF+tIcuWStBYZR5FNtTZWGzE2Mf5ksVB88rf/l//1uZ/6S3/h7wvX/dw9Oc9/lKrhP7j1PfPMM0oIYYUQemt19Xy/3vqk4/qfV456IowirY3Wjd09YZJUea4r4ihCWIFE4DoONknodttUxqqkxhDHMSZOcRHEgxBfuThSkSYRjiNRClrNOpV8Hi/wadbqJIMBvVYLpVPCbotiPo+0AiwMmjVqK7e49PBFtOsQBLkMcpAS4UiMNdx7SuEgxPM9QDDo9SiPVXAKPk7ep1QpkYSxUEopqaSs1et6fHbGlMulJ5s7W5/t7+3+xs7y8sVhzmMPkt//nzQAa62w1qqnn35ab21tFay1/02hUHwhF+T+VLfdMp1ezxhjVLfZUjpJ8FwXawwmSRDWIoREuS6t/TqB6xEEOYQ1WJ2iEOCAVBYhDcYkGKuxxhL1I3qdHqXqCHESYeOIOBrgOQphLe1Wi+polcGgh7CwefUGp48dITUWx8uhlIvRKVEUgZK0Gy10kmK1IR1ERIMBhWIRm8b02h0KI2WCoEiQK+IHBZIowvd9pJAoIZX0XTkxO6XbtboJcrmfzRcK32ztbP1fv/71r+eEEPrZZ591/kPiM85/qFg/rIX11W+99COVYul/AM7pOKSXap0msVJKobUGrXGUg7UmA2cAgyVDggQ729uMVEdAGKw1SKGyBFDYQzdtrcFBIR1J2OnjIHBzPlio1Rv4uYAg8Kjt1XAdF98LiK1m784ajh5QHZum3WvhVCaw0sEmAwZJjJ8aUq3ppDFKKRSCqN9jdHyexs4eSS/CD/JgLUJK/HxAt91ECokT+MRpglSSiYU5FQ4GtDttra31R0dH/879J47/zP7q6q+MLy19TmS1r/wPgR/8kXuAZ5991hFCmOufvu53N3b/n/lS6Qu+655LozBNosiG/a6SMnsZWYy1WAxZuBWHeKuUkqjfp9fvUR6tYnSCFPIQwVMii9PWgFYCLUEoRa/ToVwsoRyHTruDMYZCoYjWhvr+PiMjI8Rag0lpr9xmYWIcNT2N8Yv4QR4hBe16A2nA6hSJwSQRJo7pd9roNGGkUmH/zha5fB7luPTabfqdFrlyHmMtURiSKxbIlYp4uRzS9+n2+jiuq7zAt81GI3Uc50Iu5322uXrj//E3PvGJnBDCDL3Bf7oG8OyzzzpPPfVU+ty/e+a+2QfyXy0US7/S6/dNOOiZqN9zGs2mEFIi7/F4UkqkkkgpEcJiBBhAKkWn3cJqTa5QwlhQyhneeI21FosFaXGsQAqFjlOiOKJYLpEkCe12i5GREYy1hGEIiWakXEZ6PjvLywTGkJ+Zwp+dotfr4PkFMJpBp42nFBaQVuAYhef4NPcbFIslhBC0tveYmJ0mHAzotbvEYYSSWUiP0oRUp+TzRRwvwM/lCVyP/d098rm8UI7jRElsojg25fLIf/WX/8Z/8ZXO1tqFp556Kv2jNgLnjzDLF0KItLl2+ec3Nnb/Zy/nlvbqWyk2dUyS0Ol2QAi8XECcpAgx9AJYyP46VhiwJrNSbWjv1qjkc7i+yyA2SGGBLCNHOghAWIu0BseRtNsdXM/DCXy2NjfJFfI4joNQkv1aneJICen7DLoRg+115ubnyR1ZwsQJOk7wCnnieECv1USp42itMTJ7eY5O6ba7nDp9ip2tLVCSQqVMFMc4Qh62qHzHySqNKMZ3U4Tj4gQ++UqReq1GEkc4vkcaxdIIaPX7aalcfMjq+Gv92sZ/nh+b+1fDUtH+UVQJ8o8o3lshhOntXv+Hnu/9ukCUwijRQghHCHCEYNDtkc/lMCaL3dlBZumPGPp9ay1SShxHkUQR3UaLcqWKkhKFyMKElEjloBA4SBycLGGUkl6zRaVSIYwidJIwUq6QJGlW79cajI6NYqTH3sptKgWHyomjOH6OpD9ACIWXy9FrNGjsbON6/vB1SZTj0m61CXwfP/C59tZV5pcWsdYipMCSJZcmMUgkOgqxacqg16XdbOB6LrliER0lDDpdHNfFYHE8D4RwhKN0o14v54rFf1lfv/EPhBBmWCXIP9YGcJDsPfvss0Fr6+oz+XL5V3d2d7VwHes4gbJWoJTEGkscRhTyebAH8R6EPMgDwFqDpxySfkiz2SCNI9IkJl+uIJC4UuIJiYfENQJlUxTDR0rC/oBOvUF5pEKj0aBUKWOkJF/Is3HtKrW9LcrTk4StFmn9DpOnz6PKFYTR2DS76X4+R79eJ263cJQ39FACTzjs7+0xvzDPzStX8RyH0Ylx0jRFDPOZXqeLQGCsJg77SGvpd3uEvT5hb0C+UMJ3A2o7ezhKgRA4jou1UCiVVb8b2n6jqasT43+rtbf6b5eXlwMhhPlhG4H84R3+M0oIYXaWvzX9yPm5LxaLhU90mq00DhOVyxeEwQ6zekkSxTiOwnFdNBZUFvuFzYzDGoOrHFqNJu12i7HqKINuDylSCmUfa5Ms8wckWemnyNyuwSAdRbteJxe4CANxHJPP+2gLVie89ftf4uixI0gUe2tXqczOkFs4htAGpCSJY+QwAZXWMj4+jk6zhNx1FY3GHo4r0Dpi7fp1jp88SeRkoUFYsvaysYDGmgFhu4MjXaRwcKQi6g+Ik4Tq2ChpkhINBigpMWmK8lyQiiDIiV6vp3qdbloqFP/kRNl9dmf58nRmBD+8foL84R3+03r1yldnC7mRL+RzuffWmo1ESOukcYLnBhhrsgxfJ8RxhO/5ODLL4AWZ29RWZyWTUuxt7xCHIYuz83hSMeh0cBwXz/cxxiCEgxUeWjqkgsPbKS0I6dFu1KlUSvR6PYq5PAhJLnBZee1lpicnmD12nG5tn167zuTJM1its36zcdBJgnEFCosZxmisRKJwhGJrc5OZyWneeP5lZqZnqIxV0cYME9IsLzE6HcYywf7uOkoqpM0gaGktYb+Plw+wMguH0kCapHjKRVhJkC8QdgdIKZ1Gs5kEvv+Ynyt8YeWtF2eEeFr/sEAj+cM6/PqtFxfHRye/5Af++XqzmUopXGsyoMaRCmtNlqFLSRSFeK6XJW1kCBzW4nsuSRSxvblJIR8wPzuH0YY0ikn7AxwvQLkB1hy8dIkwggOKyDDzxGjDoNMhyOfpdrvkcjkcz6NZ2yVsNpg7exqZy7O5usbIxDReqYgxw+TTSqzR4EikNaBjvJwHGIr5PBvr60yOjnPn6i1cLZg/dhQjyKDqg7IVgdFJhkcoxc7GGgw9mzUaKYaUJkeRWkMaJaRRnNGLRIZ4uL5PHEWYJMVRyq03GmkQ+OerY+Nf2rh1eXHYP1H/UQ0gi/lP65W3XpxxC6XP+YF/utPpplJIByux2iIxRGFIbXubIAhItSVNNK7jgAVjLdJROMphf2uHZq3GzOQko9UKSRqjHIU2mjiMCPI5pOOBdbOP2SZIq3GGb8MAKEXcaWDDGI3CGIPre1hrqN+6wcLoCG6xjLaG+s42sydPkJJipEFpQGgSkyAdB2tSSCJcB/ycy/7eNtFgQHu/QaPZYObkUZxqidQYTKoJ+wOUo0BAkqQYnZLPB+RcnzgeEEUD+lHWoQSwSuIoBx0nMPy1VBukFDiOA1IQ9/tIIXAcx+l0umkQ+GcKhcLnV956a2ZoBPI/igFY+3elEMLsXP7W9Oho6XNB4J9utTupEMI5JO1ZgY4to6NVWvUGYb+HG7hESYhyJJ5yKLoeYaPNytUbSCtYWjqCFwQYK/EcjzRO6LbaxFGEFwTDey7Jor1CC4WWQ8BMG5SQdJpNPM9lEA7wPA83yFG/s4ajUzrxAOX51HZ2mJidxa+OQWpRSKzMDk+GMZ5QJFbjCEne81lbW+HW9esMOh167SYTM9NU56ayHEYItDEkUQxDDxS2+kgUSEXR94m6HVzHIe6Hh40kiSDnusRRnP1cKen3uvQ6XRzHQSnFoN/LkLDMuzmtVifNBcGp6lj+c8uHOcEf3AicP0Sdz/Lyk4HnlX67mM9daDTbqZTi8PvJoVsXysFRimNHjvDWlassHT2KI7M43+/12VnfwEo4cvwYuVKBfq9L0h8QtXv0Oh10qtFpgsZkTRdrhh+IxA5zB3EPw1FIRa/bwzWCNIwYnZlFhyG7129w+uGL3L6zSSUocOXFlzhz6izgIKxAGLIyTghIUlwr8D0PHaes76zQ2xswNzqGTjRuvsTckSWQEmGyUtVqjcAipUsSdWjV9vBdnw6WQi5Hp7bP+NJJGvU6NjUZaIXF9VyiQTh8PxoQJIMQyhkS2e+1KN/z2SslnVa7k45WRy5onf7W8vLyk0A8JNLY/1AeQAohTNmZ+FeVSvnRRuvthw/DcDqEcdEGt5BnbnqO+s1VbLOLkpL9eo3C6Ahj8zO0e102lldobu8Sttu4nmJyYZpTD91PaWKEftTDC/zsgxMGDo3eIuwQOZACjUV3I0xiEAhypQK3Xn2FyelZykdOojwPD8nYxCShMLzxwgso10N4bpaoAlI5RIMBV771MtdefgOB4P5zZ/FdD21g6fQpbM7DCLI4HSdIYzNkUgbZAZoQ6WYVTyFXIGrXUUpkGJe9mzAq38GYFCWyHMHzXKy1xElKrlgkTQ3WgBQCKRUgkFI49UYjrZQr7ym76f8uhDDPPfecOriYf6QewNpnHSFEWl9//R9Uxyp/olFrZDH/nX8O0CZFBQFaQnNtmTu/8yXGb+ywXttj+b3neeQ/+7OEfUPa61PyA/yxIspzshiqNVEUsru1TX17D6tBKIGxBo1BYLBILAqNRdkUKyxpFNJrtgmUolguU9/eIu01WHjyY6Q6xnUk/UGXSrXKiQv3c+2N1/n8Zz/HQ48+wujEFBiNIatOxmdmcM6dozBaYX9vF0/6TMxMonIOOk1xXJd+FOPmFGma4rgeAsWg36VSyqOtJUk0+ZERBr0eOo1RUmXhrJAHC0q66NhkbCYBjnKQrkOapJSKedSwbJa+e9joGkLmTr3RSMdGR//U9urVX5teOvOr1j7rAOkfmQFYa5UQIq2tvvqnRyrlv9VqtFIhxLcfvrHgOgQqYPfqN4i+/DWKa7uwvIznFZh2NfbaLb75j/83Zp54PyQKbFYGhdGAOI6QUmGGHb6842Qlo+diMBidYoTJqgArEEKTWoNSirDXIxoM8MpF/LzP9Suvc+SBB5BeQBqF+I5HmiZURyew8YDT952nMlrh97/8ZZaOHOHSQw/iF3J4bYfRyXFqfob6TV44wtTUAitrKxitM9wCsFrjKkEnisnnywhrGLQalAtFUm0IU011YoIkbDHotsjn8/S7fXKlEqnRCCFI4ggpLEoIsBbpOMRxjFRFpKOIBwPyOS/7XO/5EkI4jWYzHatW/8vt5bdeFuLcvxqekf6hG8ABdWtv4/UzgZP7J73+wGhtDzt5B7feGIMf5Ii7EW996jOMXn4L4pTe2AT18QrNm6skNubH7/8RWs06tTsrTJ+5iO+65AoFHCVxpMpcnpO9vBtvvIFoWpTnoI1FG4MWFilM1kgy5qB9QJqmgEE5ktrmJq7nUjl+jCSKsteYQqo01VIxazWHA6ZnpvnYxz/Oyy+9xBc/+7vM5/IUpYO2Ke7cODKO8AIXIyBJEob8IIS12Y0UgjiO8d2AOBwQd3qUR0oZHgDkJyaJ9lbpNPaZXDrFZqNxSCyRCITWDClSCCFwXYd4EKJEVg6GYUiB6jBHePuX1kb1+j2TL+T/yf7mtVeFEFfsD9BKlj9Ic8fa676L+jeu55TiRFsp5dtjjrb4hRyN9VWu/E//jPy1G0QyZeP4Ajz1BH1XUWs22DLwhRtXOe7n0NeuMzJZReQc2mGXWrfDVqvGRn2PjZ0tNu7cGSZJYARoa0HI7IVbg7EJqU0x1mAsJGmMtgZpLesbd1g6dw60GQJOMuMcAF7gg1BILwArcXyPR9/7fh585L1stnp885XX2F9bz3IJIbh17QqNThuDxaQ6q3IMSCuJwwQFeJ5L1G+ibEhQLoFJkI6iUB0lGCnT299BulmlkUZxZuhI0BY79GYIUI4DSYq0kMvlSbUe5j7isGl2t3sqRJKk1nO9grDqX16+fNnLzur7ywe+Pw/w3HNKPPVUur/6+v99bGL8/vp+/duTPmPI54psvvwqrd/+IgsG6jOj7E0UKE8uUaiUGY0SoqkJhOPQGZtkr99jyhh23rjMife/H5ukSJFBokZnbr3X7rCznmKlQJoAjBomgXqIugmEcDAmAeuQJBojJTtbG4ydPU5pahoThjgyu8Fa6+zgVVYtDPp9jInBRAhjqU5O89RPfZSv/+7vsLu9zd7OPp7uklrB6fveQzp8bcr1SHSMEpZBt4fr+6AEvf0tcp5F5QLSWIOSSDdHrjqNuL1C1O8QFEtE7TbFYome6ZPGyaE30CbDRbQxaJ2S83xqw5+ZcR+4B3E8DAWq3e2m46OjF1Nd+/tCiF8ZtpHTP7QBZEjfU+ne+qsfKgT5X203W6mUQt3r9tEGv1jg5jefJ/2dZ6m6Lluz45z5+Z/B3FhmfvYU9Tdexe0nNDzJVLWCWjrBtZW3eKJS4s0vfpm9uSW072FMSt4PCBwPN5fD9XwMIju0Ydcwe7KkicNfy9yn1hloFId9Hj13CqIEUFkm7TgYYbEqg+LSJMlGwZRHEmv297e5+vlPMzeWp5qvMH//e5jpxHhxm+7uLrlC7rDml0qSRhoTp/QHAybnZxkMerTrTXLBKMLzCft9giCHReBWxghyBZob60yeOM/mjZtMzMyC1RkYJrIKBitwhIO1liTVKNdFGEuqNZ4rEVJhrL2nxDosy5xmq5UWC/lf3l27/u8nF099+QCl/QMbwNCN2LW1tZyi8z8LKUSqtZR3MU+sMfiFPHdeeJX4d75ARQY0Fqc597Mfx/U8JGBNQvcbL5I6CqUUbs4lNzNLo7ZDrd1kzlXsXn6duQ98AIymPxiwu18DK0jCKINnrQRhMSbF2uw2SKWw1mKGLt4CjqvotOosnjpCfnwS04tAuWhtcfysYtBDBKFcKiEcB4a3aXL+JPujEyz/1j8nilcYWzyD8Yt4bon9nVeYjDN+XxyGyOoIaZzQrrWQgUt5pMLayiq5nIvrOBRGytS2a5RHR5BC4ZdGyJfHuP7WZYrT87SbXbrtFsIYdBwjlcSkmRE7QoHNch0v8FDKw6QaXDdrNA3t3r6j6k+1lr4FpcQ/XltbuwgL0ffCB+T3U+/7uvW3R0bGTvV6g1TeE4SsNXhBjtrtdXq/+VkmgP3pKks/97NYx0HHGi8IuPa5TzMeRtSloDw2SiEIyE9VKZ6/wHIMlVxAsrZFq92ksd9gdGSUU2dOc/rsWcqlCmmSgT1ZCXQ4J5q5QXvXEK21OELQbTVYvD8DeaxQQ3dpAEMuyBOHKQj/wH9mfWg08SCkeuQMlz7xCxSKVdq1XaQwuPkipULAoNOhEOTpt9sICTpNqO3vUh2tYI2h2dqnH7dZu3MbkUbs7W3Qj3qs3r7KG6+9zr4GV1qI+gSVMt16izSMMEnCQU/cyiw8WW2wJkUqhVAKG6WYobFnBy/e7bBkfzBIqyPVU77t/e1hIij/QB5gCC+a/c3r5xwlf7XeamuEUJa3N15Sbdn+3eeYxbBeKHL66Z9BiKwu9gslGisbyDeu4FbG0WNVfCelaASun6O6MM/aWJko1XitPUaLRSh5rN66jXQcjhw5ho4TpLToJMmQukOyyAH4P3w9UqBch6Q3gJzDxOIicRTjAmmGpECSMj41w7VrV9nb2SQNIyDD3YMgwC+WUVqjJ0eZuf809U4bJ40R3gjF6hT9+i6lyTl272wilKTf7yGkoDoxyf7ePqPj46SNmNsry7z8yvOsrewgyxWqoyOcOnWSXN5juddm0NhhZuk8e7dvYQIPlctl+IANwWRJoLUWExvEkICSJAmeMdhhB9Xa73ipVavd1rlc/ldbd279OnDju1UF3806hBDCJlHy94MgF8RpwsHslragrcHxA3ZvXMfbuUPPdxj74HspVEcxYYoUitiBZHmZI+UR1np9SgvzpKlBCYHrepRKFbzpReo6pZQO2Hz9NfLjVRZPHqdQKXPjxg3293bBWqzVpDo+sM6779ZRxHFMo9nEdRyM1iycPY1QAW6Qg1wet1BEiKzPP1Id4/6LD1LOFahWq+TyOYzV7Nd3WX7jJdYvP08cxlRP3UdiDHG7TQoUxqbp7e5Q9B3Cboew3qK+V6M6NYnyA3b3a8zMzRPWGnz4J36CYydO8hMf/2kuPvwYS0cXyeUcrBBUZmfprKyRz3vEqWZ3cws352UGKrLGuCDNgLQ0Yz1LpUiNzjgK1r4t9r/boSVJSi7wg8ik/zBz/58UP1AIOAATOltvPFUu5D7earW1dYQyRpAaSWolCRYtBf16E0GE8RWVI0cIBxHKClQQULuxzNj2LrGAnVwOd6SCHpIuUptSqVZxJ2bZ9h3KQqBvL2OjCKsNUzPTHD9xnI29XXpGU+vuE0VdDrrHd+H/LPEb9PqHGMTc4iJCKN782pf4//zNv8zXfuOfI3wXt1im0xsgkSilCHJ5RiammJo/wtGTZzh2/30YL8cbX/oGYeoydfYC9b1dtIHi5BSJ0YRJh6Dsce2lV+m3OyyePM7G5h3Kk2OgYxrdOp1ej8svvIzMOZioA6nAJAJSQX5+AY2gu7dFqVLhxhtXyJfymDQliVN0ashCtkZbDVgcpbIq4KANMkzBhDjQNbjLjhZCoJRU7U5Xl0qln66vXf/gd+MPfKcQYAGSxP7f8r4jrI1wNJh7cwlDRs0qFdBaYfshUbdLcXQCrSOUhc3PfJ5zKs83tjcoPfl+IgP+IEXmBfGgx3glR6Hs03NKmLRN0qgT9vo4voe1lpXVZZ74kSeYOX6M53/vd0kTjVAKkR58EBaMwDESEycYY1Cu4vlPfZE3v/Y1atdfw6y8zEtXvs7V536Pxfd+mCMPPMrI5ChiAL1OH2yKIy0Ki6McpqdnKBbKtJodFs+fZWu3xp21Nc5depDS1ARba8uMzc7w+nMvcuLCWZQjaXabnH/oEdbeeB4b5FldXmd0apY76+so16VanWS0OobUCrc0xujMLOtvXebUEx+iUB1BSAclFf1ul1w+j8kHYMAkOqPEC4HV+m6lQMZbuGsRGYP6ICwclMdSKqyUv2afsY9/J7fhfKfb39x460fzudwTrU5XCyGUEe/4FsIlTRLGFhdY93OUrGHli88x+peO4Izkee3X/zVTW23u9DtsxppHj59m/c03iTpt1PgI/d0afi6gXCnRLpToh22CMKRb22P02DHq+7u0dzfZeumbNE8ucfToETpR1jI1JkKpDBs31iAcxaA3IIlj/HyOsw/fz9K5M6zeOseX/y1MeQndKy/zO1/4FN78KU687wMcu3A/80fPU56aRghD2GwwqK2z9vIO1dkljj74HmwYcf6+S/z+l55l/kiT6XPnuPKZz1DIV9GOZenUEa6v3OLIyVNYk7K936Q0c5SJqVlmjh6DJCVJUrY2N2nLJtWxUazwGT92jK3nPk+3vkd1fha/UMBoQxLH5PP5rNA1FpMmmTewFoxFHgBhB5mQYdhV1Lwz0RfCqm63oysjpUca77/9E6Pi+O+8G0zsvHsEsKK2/ubfzTxNhscbMWzxHrpeiU6SbEL24mn0868zv7PHq//jPwEpGbmzzWh5jF9/8StUPvAjVKfnWf76V9FRH2UF8c4exlj8fA7cgCg1uL4gbTbJuT5Xbt3GjfY5vzTBVz7ze4yfOMnR974fpQSDsIvvF/B9N6NiKUkaxyRhhOv7FCfHmVhYZHRqgdnjp1l+4wU2RsZ57KEuV6/d5JVnf5uvfuqfcfb8o/jBCH65xPTMHPlSicLkKAsLcxlb2Vg86fLoe95DEsWUpyaYPneGq8+/yiOPP8zyxhrjs5OUqhOs3niTfqfHwonjzCweIR2EWbNHKBYXFjJyiU6RCtTkNI5wefXzX6R67CT5fJ44jtFaI6TADGcePc/FZiTDDGYf2oIQw4MX736vpcr4EjZDSi02/a+A33m3P+28izKHad65+mS5VHii0+kZhFBWGJSxmHtGOCwaKxRRP+Hkj/wIr6yscbqTcL4XZ9lraZRvvfU6kYTJpXmqE+PojR3SA9x7v4WJE4LqCMr3SRJNzlHIQUp70MG6khNHj9Pf2+HhP/ExYgN7O5ssnj6fXQiTYq3EaIOjAhwjCPsD8pNjGSTc7eEIh9nJGWY++BH0B38Ux/dobCyzcfMKKzdvsLp6k6hRp7O5zc7LX0OZhLRYZG7xJONTi5AarNWUKxUOkNXRI4vkbyxz584GhelJZuaPsL5yja9/5Su85/778LWmtrFMoTBCkK+A44FOEFZhjMUYkFaxu1vj87/3HB/+uZ+j+Ph76HR7QwOQGGuJ44QkNWgjsEPqvD6Eg8HY5N7E722DNUKmB5Wa6va6Jl8ovG93860PCiG+DRx6hwf4JEI8betrl/8LpdRBWx9pIZH3gHBDXB5rSZMElQs4/+f+HCu/83tUVrdx8gFvXr9Cr9emurjE8UsXiXt9TK1BO47pGoO7X2Pj1TeYe+QhXt3eJW/BRCmikKexX2Ph+NGMNeyWmDq6xJ0bl7F3dhA6Y91mkxdD4ESBdSTtZouJ2Wmk9EjjECcIhsOloITA9COqE/NUF05y4ccUxDFhp0u/H5LqDBXcWVunXJk6oKkiRNY/EELSbfR49cUX8UoF2oOQtNWg3Wqw36jzwSc/QNpp0a5tIX2H2t4eyitRKlcpVYp4jotAoTyPzTdfZ2tvn9MP3I8RFjfwCfdrWGMyWrmFJE0xWDQmaxwNB1J+0C8hhHFdRwojfwn48nf0AAfdvub2tWMS+9FOp2ut4C7ka+XboAeRTTCiJegoxi8WOPtzT9PdqzGo7xOv3GJudh73g49Snp6ktbtFPg3pj0+wEUc8WKzyyr//99S+9TynW03Gcg6vGsl9x4+wvbnBxPhR8qOjuNUJVm+t4LkF0l4va8UiSeMU6w0THmHJ5XO09mpIa3EdhzSOEbkcGJMxhYZsH6s1ttsZJtMOQVAgKFRBZmSN8cUToFOI4+Gcksj6BoM+b7zyKqNjs5w4cwLlOnzli19ia2OLS5ceJ0k6dAfjpP2UcjmP68OgHzLo9dnb22ZifArfzeYgll9+Ha9YQXoeC2dPEcUJSRyjPPeQLxjFcWYMw8zeCvGO4k3cm6+/I4hLDkeTrHU6na51He8nd1avHxfi1K17cQHnnoaPBIxN079cqo4EjXojZTjJYxGgFeKedqS0hyM8GAmxTrE6onp8gTvPP8/ZyiiMVyldOEscpwz2thkt+di5Y4jqGFeuXedsdRS2t0m9gJe6loWf/yn8fI64n0GuIglJowHFnMvKc8+zv7tNmiZ40qU76A+TpcwblUsldtc3iAYDAs8jChNKFZU1jYbYgRi6tKyJqcAqdKohjbMPWRrkIIKhTJxAZrfOGDzp8Ph734vwPUwUIazkA099iG4Ys7t6g8/8039EqTzC7OlHmDhxkuMnz1AojVAovf1sGrVttm8sU56epCthdmEBnaS0Gk1GJ8YOk7yo18MeEsdAiQP0MwsBUjpDJMzeG8KHYJm8By+QGGt1tVL2anuNvwz87YOzPjSAIeavrX3Rra+bPz3oDxAI6RjQQ+tzRIp5Fx90ECIEGbjTXttAXLnJSCGgcXQOf2qcZrtHuL6D6xapnDxJce4Ymzi83ukTFKZp5SQLP36JqTNnCXsDUp0ilCDVgnxljKtf/DQX50dZL7o0G7sUcqOYdjMrj5TEGEuuWCAK+2ysrTIzO0+z2WB8+PvCZAdvhvSxjAEuM9EHVDZjKDQGB6sEUn77xXJdJ8t8BgOElJl2AZZisYDrOJy++Bhf+Nf/nK/9xr9hamGBqfsfZ+boCarjY7i+x96dLcIk4fjiElKmOJ7HxMgoxXyRQbdHr91m/shiliMpSau+h7THMAJSo1FCDW++/W4o4N0q3WZvOhuft7I/CDHCPm0vX/67nD+fvDMEyGHp92SxGBzr9fpGCJEl/cIO6dtvTzaszRA9OyR/YjVuvsjWs68xlwp2BMw+fhFrstEosbOFcB2mzpykMHeCSEM/6mOF4sjkFItHZkmiiJwf0Kk3CaOITjeiWE7w45R8aYT+5g5uvUnl+CRpmmQHaDJSRhDk8JFcfu6rnPhLv8DWVj9LnoSHUHo4c5jpimqrD0tpaTNq2QHTWKDedvjCvt3bKiGztyvBQWGjGF95PPbTf5ZHPvqzvP71L/PCb/0Lbnz903zjN/bxrUO1UKIRDyiPjXO7Msb5936A1AhmZmdwlMPu1jaO5xP4eQZxiNWabreL4zsILKlOceQhAH93IBZ1aKnG6EOQ1FqBsOpg3AIQMhxEplQoHKtJnhwX4nMHJeHbkkBj7M95rkdPDAwgtbj7I7+9+XAgyJA5KuW4tPf36L3+FiNIWJqmODfF/p09mhsbzDVbtIo+xbFRSvmAk/edJQ5DHMfBDTKqlxWgVJbZv/HqZR589CGazQ6l6hhxamjv7pMGqyyeu0CcplnSJATaaBzfpTI6Snt1hV63he86xGGEny8dWO8hWVUcNoHu9aICkTWevwMs9k551SF06yjQKWm7iXQklz74Y1x634fYWr7KrTdeob69SXt1E1HM0a032HvjOmsrd5g7O87E9DRJHLN9Z5PFEyeytrBUpHGK46osL7Emy3s8d8iAFu/oAn77uVhj7vm/DEyyFuN6rrQ9+2eAzx16gANdvq2tVwuk9iP9QR+sVQiBAbSw2Ydm5DuyS4UecvasMeSCgJXPPcd4mNC0homHzyM1GVx8/TaBgFqhQq46ShJHCAcK5TzWWNLhjQSI05R8ucjym9c5evIErWYTIw3Sz3H/gw/w5nINtB7O8CUZe8ZmBugW88xNT3P7rTeZPHKEVr3OZKmENnJoyDZzaEpghUVgwPpDK9BDExjahv2ePhbjiKxfr82wX2FI2jWE8JlZPMvMibOAJup3EQY2rt3k1c8/R7kyQlAsUR4bYXdnjyRKGRsfZ5BGODKjiRfLBaRywQhEYlC5rEWcNWMtxpjvaKXvFiKsNarfHyCE/Ijd2MgLIfrWWnHg+3BS5z1+Pj87iGJjh+/fYDFGYI04TDDe9mTvG+l79LZ30W9cpygV6VSV8rElbGoYdNu4m/v4woNyETkkfVhridOUxOqDAhYdxkT9Ab3BgImpCZ797OeZW5gjzVd4dXmTnUGXcNAliiMcxyMK46GQhEAi8Qsl3HIOGca06zV6YQ+TJMM28rB9eFA+WglWIUiGSYxAa3MIo34/X0pKBp0uezu7CMfJOnfKQ2Gxgx6m2UE3e8jY4AUBtb1dnEKOZhQxe/IEnutz+8ZNxmenECqbpBJIkjhibKSKo5ys0tIax/WGCZ7FJgnW6qG8rTl0/9+9HJQiiiJTKBRm9+3g8UPY4ODdGuRHXd8nm3Kzw5pTZDw1+11ZI7iex8bzLzMVG/bShOID5xBSgevS2dimHEb0dYo7M4VCYYQ5RLIOwCwp5JDJE9If9HFdl1HX50v/7lNceN9TnPnoT7P4vh8hGB8l7LXxg4AoCoexMGsIjU6MoQOPuakpWvu79AddBr020j0Qn1DDeK/uPm4mGCFcF1WpIgse2ujsRn8vO9AGVynKpQLYDI6VQ7UDITNETimV8fktdJttSC35SoWl0ye5/tZV9re3WTh2hChNUENdgzgKyRfL4GS6ScZoHEcNDz3jBWS9GPt2cOZ7m4HxfR+lnI8edtEPRJiNMR+KoxhLVvBbYe8ZvvjOX65yiffqDK7cxAscurmA8unTDKIILRV6c4+JQsB+0iO3sMhw+OUQVxb2cIiWxGQlWzQIMUnKaHWMtB/z1U9/jlJ5kkL1CCPjU7Rre+QLAUkacygjZBJcz6G4sEhucpy50gjt3T2u37yGzPlDR+cicLJET6i7BuEFtPb3+Ue//Issv/UGTqGEdZ1D5M4O8YB3oKZYbXCkwPfczADeMRRz4CmzYVFD2hnQ7fQ58/AlwkGPF37/K1w4e27Y/DLDMJUQRyHKD0Ap0iRGoFFqWAFIC1Jk4/AHIhlCvBP8uTt+JuXhg0DGcYy19skDE5ZCCFvfuLwolXOuH8ZoK0VqHVKtskLxnm928M2ttRirkcbi+z47L19mdJDQHPQonlnCrZSwRpL2E+LdOn7gMtCGyugEqdZIHHRiD6d5AHRiiOIEow2kmiDIkRjL9MwCG9dXePFLz4JQTMweoblXJ8h5JHEERiOHpZGVEpHLk1uaxy2XOX3iNBt3tnn1Wy8gAx8rNVZmU4XWZOQwo1OQDl/4l7/O/qc/xdf++1/j5U//W1rdGqoQIPN5hHSG/RiDFdkj5IGQhcRogTBOZmTirnIJ8m7tbi3cvn2bhVOnOHrsBJ/5F79BwfOZW1pAa40UCisFcZyQJilSOTiOIuoNcJREqmyqOMsDDCgzvL/O4Znc2w0UUiOURqgUITPquhSOCMMEKeT5+satRSFEdsUTox4tl0u+zjDP7+j4Diw7u8AaJTNxxNZrVxhTDn0spYfOk8Yax8kR1tvkWh2EFPSLJQqVcbROUUrR7/WGHH6GvPoIawzaGNJUg+NQnJykE8YsLB3hyhuX+dLv/ja3b97i9q1l/GFdbvTdzN1xHZIkRXo5Rk6fZhBGfOjHfpREG+6srWOlwpJRug8FIJRDMuhTGDT4i3/tz/PYA2fQL7zE9X/+L3j90/+ereVrJCZEFnLIXACWbF5RZzHYWos8mCw/QOzssFS0oI3FKRTY392iNDPBhcce5rO/8VukcczCiWPIwDuUlmm329mEsVTgKTzXYdDvZOPpB0imNQfZ2XDqwNwDzR4go1kr+GBkw2IPJopEmqa6WMj7RvDIIQ6gjXk4U7SS9p10i3dmmYcpkraInMfuG1co1TtoT+IcWaA0OUvYjwhKFVpbm4xZiMIYFhZQuQAzFFxMdXqYySqliKMQz/OIogihJHEUMTM3x+7mLomxHFk6RmN7j3YYEieGfruHlJJms8n45ETG8BUOSgp0lBIUy4wfXaTRavHI44+R9CJsqsk84V2DFkIRDzr4OUXqF7FunkoB6A3ov/Yym5dfZWt0BGf6KKNLR5g6fhy3NMJhPzaMsqrkbrIF0mKMRTkKmVN0mjU2Vle4dOkSX/zt32Fqaho7Ws0aZAde1WTlXhrHlAs5mnEfxxH0+10mp6qH3viAC2etGCKzGWJ5L3Ylh1VKxhfIBmcOyhsB1nEcMDwM/FtnaDYPJkmKMEoIqe9SrqwaZs0ZJHlgUdm3zXhr7VevMJpzqQ+65M+exiDRGFKp6a+ssuQF7PZ6lKdnMoUQaxAi64wdtDWFEESDGM/16Lba+K5H1O9RLhaZnZtlc3UdJRyqo5MoKVi+eZ3tzS2KlQrbm1tMz80SpwlKKlxENoOnwC+WmAwKpP0BruNmwNA9ELYYDpnEYczc0ikWp+aIU4m2MWLQJ2zWae7vIdpdbON1bn/lOT51Z5WZc+eYPHOe/PQUM7NLTM4tQJKCFVmMFlmpub6+yvpbl+ns1rAmpdloMTo2RSEIaLXajEyOk+qUfqeHQOAISRqHFHIONrSkaZxB314Og8BqczcbuQfqzSBue899NUitsSQHyMEhdmGxwugIac0jAHJr69WCsJyJ+wOsjaW1ZohBW6xIMTbB2PTttaW14Cqi/RpqfQvPgX6lTOX4cXQcoRyHpN9HbOxQchwaaUJxZjpz2dagtSZJshIuAyksYTTA8xziKMFxXJI4JI77zM/PUCgVSLXBaEuaCiqj46zcvEW1XKHT6WahRAiUylRD4yQF5WatVyFxlJt5rHfmtQKs0LiuixIOUZKQpEn2QfselflZJo4fJ1EeOIpjp5Y4KizP/ff/gM/+b/8D1YkJRsZGEekwckoOL4vjeozPTHP03Dk++PTPZPh+o00+8Gg16+THy3jlAlprosGAOIqysXFjsA4ErkPYHeB5PsJ17uogHlqvPixtLRFSG6ROkSZGmpiDEdpD4pwFaTRCpzLp9xEmPbW19WpBWptbBDGVpAkWI4zJBhWyGl9jrRnWn3elXA5EnHq7DYI4JQ4jnOlxgsoIaInj50l2GhQaHWJh6ChJcWIUnWqEUBn4M5Rrk1KQJukh9SmMQpR0aLXaxGGM4yrmFufQZFxCA1Sqo+zu7BCHEVIIWs0mjlTZfL4QDMLBoauydigp8K6pTZY8SdfLPCYWpEGS/aUwTnALBRbPnCZKDO1un1OPPsrM0RP8wt/5b1k69QCOk8sOfVjPCuUhHUWv16LV3Cfsdnjjq1+jE/dZevR+ur0GjUaNiYUFpJIMev1MNqfXxyQRjhKkWpPLBXRabYql0rBzKZE2U0x/ByKVGYEwWGHfURSKex5zoMAq4jQCaabcUC1Kmaang5zvpUbbwxKCgxk08XZ0ydqhG83UP/B8tDWEg5jg+AIyOwKU69Ff2SJvLK04Iq2UKIxWsUMeoU5NZgzSopQkHEQ40iGOYnSS4DiKMMnEpISUCCVwfW/4FrIZQNf1uXXrFqPVKvvbO7iui8DgOA5hNMBKezjvf1grDxG+LGEbvgcNXpAnDQKMTpHSZvX8sPdh0oTAy7N47CRhHJNGmkf+7M9z9D3vIxp0svdsXIRwEY5Lq9nk1vUr1HZ3KHgeo5OjTEyN8fGf/wRP/qk/wchIgW6rzuzsAqSWqD/AUYpBt43WEflCQBzGCCEJoz7FcjErIzFZS5t7iPmHbl9mh39PImrfdvhi+HtZGZmaxHqB8qTLCWkNJx3lANJkMm4eQqghQiMRQg1j9d0wYKXIZM7mZmgWYNcOGDt5iiiJMEog0ohobZ2y69LoxThj07i5AsJkIpFxFKGNAZnV44Owh+u5hFGchTYhcB2XJByAhMQYRsfH8XJBNttnDWPVcZZv3qI0UqGxX8sGLq3BDTze+P2vIciURL/biKwRmUaR47qoYoko7A0zGI2VAmUz3Y4oTihPTZLL5Vhu7vLAn/k/gbY4xmbahp6iP+ixsnqdZmuTyekZFo8cpVAo0Gq3WThzCq+YZ3f5Onv7uyycPEohX6C+u83NG1e4s3zrcPLXCwKSJKXf7VEoFFFSoXU2DaWVxsgfhn60MJ7rI5CnpRUsCSmy/reUIIdwqbAI9fZC4MALHHSf/CBg7MNP4bznPQRjY8RGI6UgCUOioax7t9OnNDOXjTdZi1CZm88y10woatAfkMvnCXsDDoWjsURJDFh830M6gtn5WRKdGYnv+jS299D9AVE8oN/ukMYplcoI0a111p5/HhnkstsgxT03hHc4SAPCMLKwQDfsIIRFATqJwRiEctDWIpQisZaxxx9jbPo4OsoGRMM45M7GbeqNHSanZ1g6dobS2CiDaECMYfbYUZTvs3Fng063z6OPv5e030coy97OJo88/jBr68sUqyUcV2KtYdDvkyQx46Mj6DRGGD10/xyqofxhtwUOB8yWJEIeMQfaOILDw7+nDfj2TtOBdLuEfthj7r4HuO+nP0YUJcN2tYVeyGBvj7XmPlue5ej95zON/eEBDKJBRisVCmM0SZLgeB697tCl6qxsGUQx1ljy+TypTqmOVhkdH0PrFK01nXab1eXb5HI+W2ur+F6AEQ4Pvv9xuhur7C7fGqp2iO82+4aNQ6rziwy0i2sEOtFspRHrg5D+QOPnXDr7OwTHTnHxwx9Fx32E57JX22dja4tiqcz84iKBnwMrqO/u0arXUdJBSZc7G5uEg5ilhaO0d3YJoojaxh18TzE6PcUD73mU/e0dxsZGabfqNJv7TM9MDBuWZvgMiR4/jOMXIoOT4agUMJ1qjbHmBzKtg/xzEIfE0QCDGSZdBuW7eKeO8HpOcebnf47q4jxpmmQDj9qQJpZCIUAIQ5JmocVRGffOUwq0xiYp/W4HpSStVhNHOXS7HY6fPI5SCpMaHN/j1q2bWJ2weuNqRvqQDsloBS/wMHduULt1eQh6q3ftkgkLVhtcL0/uzP2sbmzTs4bS8RNMXnyEHoJao86O63LkA08h/Rz9aMDKyk20STmytMjIyMiwz2TZWF8jHAyYnJrOeiQbG4SDiJMXLnH5hReQvTbnzxxl5YUXcQcpYdRjYn6GJElxHcmbVy6zuLRALh+Q6ihTGz3IZd7pwv6gCm8gtNZYa2ekSk3VphpjTEaVecdzMHT5na0pCw0ZqGOQRmM8xUN/8edY+MiPUD56iijRGXwpDHGUYE0m0GCMIe0PyCnF/tYm+3vb9Psdmu0G9W6TQbOFOywV0ygmCgcU8nnOnD1D4Hk4BnydCT8nJmV/ZwdPKvxciXAwwHckvY0VNq+9SRwPkI6LtvZwpkSYuzciDUOOPHAJsXCElb0apcoYI2NjdJVi1/M48eEfwysW2d3dZWdzi5nZOaZnZjI3KR3CKGF1dZV8Icfs/Dwg2N7cBis4ceYC+1sbrN64RtzvUamWGfMtV7/5VeJun8roGAvHlrh64xpLR45mI2ZxkrGZpDqUnUeY76NP/X0pfoghCDcijaRsjMkwQGPe8egfoNN0T4gQkna9SbvRxPMU6CzqKCUJw6yVCxbf8+g2GmyuroGSPP7U+3j8Rz/Az/yFP8OPf/yjRNGAcBBSHakO9fM69LodRiZGOXbpHAMdUQly7C+vkzabbN28grKGXK5ISkCaQODmEI0d9t94iW6zhvJzyOFAib2X9SMFpCmn3vskc5cepjxSxfEd/KlxTn/wfUjXY3l5hXgQc/z4CXJ+QBJFqCDHzvoat69cZnxynOrIKEZrtre3UVIyf+wY7XqTvc1dHnrwAVrNBo1ag8XTcyjd5vbzL4EKKI5W8DyXo8eP0x0Msm7qIVZhf+ibfo02ACVppMgZY5DDXR1v/+cHdi0Zf1C5hGFMrlDA9Q/k17L5tXDQw/cd8vk8O9vb7HYaPPTU+1g4uoif8+j0ezS6PaL+AOkqut0ugecyNjnB3s4uYa9PpCPG5iaZnJlAKoErBIPdLZrbq7TbDYJCEadYJRzECLLwItKU+rWX2b92hSRKkIUSxpVZ65cs75FK0Wy2KIyNIT0fKyQy5yOs4NatGwR+wOL8YrYvKDU4Xo7XvvEcr379ixw/f4FcsYjFsrW5iaMcJqamMUnC2soyM0cWaGzscGzpKNvb20T9kEefeAwZNjD9OqOTWcjodDsZ3jGEyd92Ej+kECCEEJnesihKaa2yBzz/H0qCkY1q9/t9CoUKUnlZiSMy2DUJQ/L5gGatTr2+z3ve+wTFahXhefilCqXqGLl8EW0NpWKRbq9NlEbMzM+ghGVndS2TaFOKkUqV9e1NRksFPvYTP0G3XmP95nX8wCcYrdLp9TP3jsVKgYck2rrF6te/wJWv/x6aFFUskwqBjTUYQ72+T6lYQVsfkwo2bl1j5dYtRiojzExOYaMki/cCjE4o+D4f/PGP4xcKKCnZ3d3BUZLJyUmQkpVbt5ien2V/7TZRs0Z5YgzHdWntt8gHecpK0Fi/g/TKFMqTtJrNDByzFiMkRsghh+GHGALeTjAXwffDMv1+A4AQCqOhP4jwisVMNt3aYU9CZzMEDmzvbnHhgYtIz8NaBSqHFT5CeuSLFcamplGuQ6/XHapwwtHjx9lav0N7dx9hYXxxjtNPPMZApBQKec7MzfLsb/4bOo09xiZnGKQafcgAyvoAjuNSLuSxK2/xm//tr/K1f/fPsFLjliq0Gk0C3ydXLKB8n9XbV7j54jc4cuwklcooJk6yUHFIzbScuPgITn4Uqy27G+tEUcTU7BwIw972JtJxGKlW6a7cpugp2r0eo6Oj9LoZhF0slqjfvo6OBozPHaHTCzPhainQ1mY6xNbwwzqju4w2i7U2kMYY+8PbRZ9Bu0kUo01KLl8Y5hEZJp9EMdYa9nZ2WFxYwCuV2Fy/w6svv8yg28UR2b4AYyyOcnFcl2gwoNdso41lcnaWkbFRbl65Rr/bp1yqcPHRx/jIX/4rvLWzyejEKMWcyzc++1n8fB7yxUxy/UCceXhoOjVMH73I+x97P1d+83/nH/yJH+cL//R/YmN1mdmFWZpbW+zdeot+u8bP/bVfIZ+vYhJ9uAziAO9XVqLDBIEgbtbZ31hhdnEJkPT7Ic1GiyPHjnPtlW8y6klKY2PUGnVy+Xy20qbTwysWkb0mnTs38Qs58qUS3VYL13Uyxy8PWsz80L+EEEJibfjD++7ZetWw38X3XXK5fFbCDEWQon4/63BpzdTkNK987ausrNxmZm6GQiHAmHTIzzMUC0WMAdfxeP2lV/Bcj0GqOfvgA7QbTXY3NvGDgNZujeLIJMff92PU/CKVkSlG56a58sbrTB87QrvbO6yf7QGXWQii/gC3OMGf/+v/NY9cOsc//T//TXxXUNvdpV3bI9GGUw88SqE6AzrJqpHh3P4BuRRtUNagHEWn2yIXeDiujzGa/b19FhcXMXHExptvIoxmZGSEVqvNIAopFEq0212kcgmCPJ31DUzUZfHoEWr7jQN/OlRD/eGvERzyIcIf4tKorBuXjTVFOK6L63kIYzEm68NrHVHf2aE0XuX2nWWqk+Pcf/QoQiqSRB8KX2lr8Qp5kjRlfKzKzW6d+tYGpfFJnGqFueNHWb12gyPHj9LqNUFrgnyFsx/4cW4v7zA2M0XYGWRaQCPj4AfoZhPHGzJ7ZJanaJ1Q66Y89pOfwM4vceTcfaThgPG5WcAlHfSJhureUggc389S5eEyS0R2QCQpQXUUVXCzBRHb2xRyPn55lG99/nfJuS79Xp/JaRc38Lhx8wYPXrzEzVs3GBsdxcvl2du9Q9rYJT+9QGVigu2dGjOzU8RxfJj/ZWyN4SY1mS3HkH+ouyu0+uVf+sVfUkoVjDFWfBc20Hd1/AfcM6UwSUqv20cpl3K5CkLiei46irj86mtYV3HqwnkWjx+nOjFBmqbDbRsH20Pusnu69SZJ1KdaLXP71m2Wjh4hSVOmZmZYvn4DX0o6/T7C87HCUvBLnLr0ALW9HZTn02m36aUJsyeOZgLQ7Q6OUHcTaSFwpEur2yZ39BjTR86S2pT9nV12NjdoNJuEYUiv12e/VqNeqxGFA4rFQiY5N5xLMNbiuT75YolBr8P++iazx46yV9umtrpM4Lqs3r7JzPQcpUqVUqkCQpEvlBDKJV/IsbN6E6c0SnFymtGJSdZXV1HSkvODrBUssu6+sWKomEbWq7C8o+3zvatFa611lBLa6Lb6lV/6xf/cdZ3qkA32hzIAx3HotboZSucEVKtjxEnEzt4O9U6LIydOcfHRRyiNVNEGklSDkEPOnL2r+mWGok/asLWxxvTcNJvrd0i1ZmJyEqSiUq5w+8o1/FyOxdMnaXW6dDstCrmAqbl5uv0e3f6Aer1Ou93mzGMfzNa3NWoc9D4sFuUq+v0GbnWcXpyys7WFozzGxicYn5ikUq5QKpWoVKoUSiWarRZra2t4XkChXB52EAGtEVLRqNVwhaQ0Oc03f/u3mC7kuP+Jx+jU93Glh+fnkY5LasDLFZCui7YwOjlOfv44biEThx+pVrl1/SpjI+VMjh4zPPxsREwOexaSbzeA76dSdF1HaK231X/5S7/4F1zXndFa2z8Y0iCGciTZf3bqTXJOQJAr0e112a7vUZ2Y5MjJkxRHKyRJgh7O6h2oZbuOg3Iy5qqSKlsopRSB77K9dQelBKVCke3tHYr5Ivl8nsLoCEk/4ua1Gxw5f5rZ+QXiOGF3dwe0ZmZunnK5zKDXZ2VtjUq5zMTCEYQL/XYj8zYSHE/y1o1rRF6BqbkF5mZnqZRHcRw34+QfMoNBug5jE5OUK1Vu375FNBgwOjYGabbryFpwg4DK5DibK9dQmxvYqIsoBRQLBdr7DUqlMrEZ7klMBVpqrAbyRSpHTwwp2ilBoYgrBXuba1QmqqSpxlpnWE5nP4+hcMc7n+/jEK3neSJN09vqV/7GL/6U7/unkiQxP+j+gMMGksxGqJMkQQ9iUmNZ2VhnZHKSYydOUhkZI40zsqeVGeIspYtyHaJ+l3ptl8b+Pq1mg1arSbNep9WqoxxJMfDY3d5mbGwCjGV7a5uJqUk6vS4zUzOsXLuBWykwOTON57rki0WajTY6iRkZqTK3uIhUku2tLWYX5shNjOEWSvRbfRyTsF9vkZs/zcPv/zDF3AhpYtHaYq3A2KxDaoXAHLCXtUY5LtMz06zcukk46FEdbhUTQmaafkKw8q3nmBvNFMO7UcjUzCy7a3colIqkOhl+bNlwirICLVJy41NIr4C0ApMklEZGaTaamDTCDwL0sDwUhwsWD/z/cPPiMFTYe4WkvoNmgO95MkmTVySwLKTgD1ZmikO9QKUUSRghEOzXa5y97wKLR46AlsRhirAKaTxs4uI7AXG/y/L1t1hfu00SRxSKRaqjo4yMjFAoFdHGcPPWLVZWV1i5dZtWt4M2msmxKlcvX6bguLT7Xc5feoD1N68jpEOcZLzAubl5CsUK3W6PRqPJuQcusXD0CG+8/irRICY/Ps3k/ecR1TFSx+X+x99PkhriSA8RS3EvjeTbO2kma2JdevBh6vUm62urqLyfGUcQ8OJzX6K3vUNQyBHFIf3NHerrd4iTEK1jsHq4BzFC2YyBZOOExsp1zKCBlCbTTNaGpRNnadW76EQPu4MHQ27Ddo0BayR6OOCRmqxJ991neSxSCowVKw6W1T9cFZjtvhHGkgwiokHI1PgUk3OL9Du9zJVaMRx8tOQDl9s3r9LqtFhaOkKpOo4jJdpkTB+soYRgamoWjGDQbSJxub28wslTJ7j95lWmp2fZ2dqmVB2jOjGOf+cOrf09csXScFQqzVbECkmztctubZcTJ45SLOR45cWXOHv2HJXxKfKzC/hxP8us0xRHOMPmljj8CA8GSZ170NJsMxlERnPx0sM8/62vUxoZYWRknJ07a+h+HyklvW6fSrnEwnSB1199jXypiOMIou4ARzgEno9U2b6AXhxRtJbdmzcpTk5TnpjBGo3rBYyMzrKzvcXs4iJxmhzeamMPOMECLcQ97t9+zzMbzsOuqr/51//KmJDy57ROxQ+aBCqTbftCgkk1/XYfR7lEUcrk7Dw6zYgDZrjLx3Xha1/4DFHY54FHHiPwi8Rak2qN0XenWo0xJDrFJhrP9Zg/dYp2bR/lKJSxtPdrrG9tsHj0KO1mg+rYGFvbWywcXSSKU6Tysta0tIxUKwhruX3rFmNj48wvHuX1V19BCkGlUma/tsvo1ALCaOI4JEkNrutlTb4h0dMeKHTf0/SQWpLRFCWVSoUrb73FxNwkr3zlyzz68INYkbJ7Z4O56Sk6nQ7lsVHKY2MYna2WiZOQXq+D4yj8fI5UJ5jiCPPnz+H6AUI6h63qyugY9foeApOJZ1v7DsK+HbYzxN29A0PFkwPQ6oBRYA1oYYSSSpiE/5eUUt2M4ihWSv1Ah38gCiFsphYS9Qe4UuEGOTY3t0iiJHsR1qAkWJHw/HNfxGrDo0/+KGliSdN0mMm+Y8TpYBJJZeIIejDg/AMX2dneZe7IEQrVKjnP55XnXyBfKiF9B9eRrK+uEgQ+eigeXd/d5c7qMvm8z6lTp1hdWWF/b5f3vO/97O1tc/mN1zJ1bimJBn1Wlm/S7TQzL3AAYQ/jwNvh2MMtXiRJysjIGPMLi/z2v/iXtDd3MAyYOr5EHHjs7O7jBdnewgNQRwhFsVimUCrQbNfphz3yQY5kb5skzLaaYc0wxGcXY+noKXZ29lA6Rd4zAfTtELHAWDkMDWCsyh4UGkVqBEhX9MIkVo64JkWg14Rlx8n0ae33nfcPURsznGnr9/rkCkUMlm6/x97uNkJoHAVxOODam6/SjXo88WM/Rm8QwkHdb78HZ09CiqVQHuHigw9z5dp1JhfnmZmdo+B63Fq5zaDX4/jxE2zf2SAa9HFkxmjO5/MMun2Wb9xif3eX06dPE0UDbl67xsWHH0Ubzd5+AyEVmxtr9Ht9JibHMkRySG4Sdhji7D28InsvoqYIBzELR44y4hdIOh2azTrGWs49+CDbnQ6DOMFRbha/hcIKSaoljlOhWJ6i283Irx4p/XYnK421OdQt0EaTK1eYnJhhZ2OTwPOybSKOi+u4WZlo7x0PH1I7uEvx0CabUjII6ygHY9npicGanJm52LNw3fc9+D7WjIihurYWEquy22pNRtFy/TyO8sgXCuztbBAPevS6HVZv36a+u83Z+x7AyiDjtwnzPetViUA5DtJxCZOUscUFzj/yENdv3iQ3UkZI6GztMGi1abSanD5/npdffBFHCbCGYrHMkaXjlPIlWns1lq/fZGxsgmIux5uvvMLp02eZmJwgHXTY2NzkxMkTWetYZKNaB/uPbGqzDGvIKFbm2zugJoFHPvghjOewt1UDPLTjcfzBB1jb2rrLShYKhcr0FaxFOQ7FcgltDcIK4m7/MBG1w9JaCoGOQhaOHiMRir3dPQbdPrV6g93dGoN+hOu4dwdD5QFKKe7pIA+pZdIa33OxJr06M3OxJ4eu5IXhJs/v6QHs20IACGkJwxDlOGhtKBQKFEt54rDNnfVl1laXGfSbuK7L9OxCtgxJOAzHEr+jEQgBSRKxu7NJs1VHupIwilk4fpKLDz7M7uYuU8eO0u30ePFr32R/Z4dytczM9BTf/PrXcD0PnaRIx2V2YZGpmTm0gVs3bgIwNzvL+vodHE+wunqbxcUFxiYniFOwwvnBeqAW0jihODLC9MwMte0avUFEqDVBtcr4yePcWlvBd71Ma+Hetr7NOqgHF3hQ2wGbvG07kACUFRhjOXHhPlZvrWC0pVCqUKmOsrOzS73WwHPc79g1lIhMw9kI67oOWvDy4RiZVPLFNJtvE28TIZYKIZzhMzTH4fcXSh42eXrdATk/YBAOyBdLVIolup1OhmMbTa/XYmp2DukG31fBcaAXEIYDdrY32Fi5zf7GBr5SJL0BsydOcubig6ytrPPBn/hxZidniLp9+q0mSwsLVEeqXHn9NbxSDiszMGdkdIKFpaOUSyPs7exR368xPTFFba9BGEacOHmKJIyH3MF3Udm4RyfIvEMvTwwJHMp18PJ5tDZs39nC93P0wpjJY8fJjY6yvb5JEGRJnL1nPnE4h4LjekR7e8TtxnAa6O2CPBhL3i/y8HueYHN9nbjbpbaxy/nzFwkHEXEYfcfZ3uE6AhBWZL0Z8eKhAVgtXuh0OpFSUh1GveHfOFj5Lt4xJo4cNiZSQxxGuK6XlXLA1MRUtqYFgJQ0iZhfWCBJ9GE2bb9HjmGszTaMK4WrJK1ajVa9jlTZyPTk4gL3Pfggr736Gu//yY9w3wP3E3cGtOpNTp04Rb/X4TOf/NckYYjv51Ceh58vsLCwyMTUFP1+n9XVVbY39jhx4jRpCtpm5ayjJI7j4njZo1znMBwIk83lHlwUbQxxEmOHtPp6u0mhUmLn1hpxP0I6HoMoYfGBi8S+y8bGJp7noeRwmAOdTfraTLfQE5La8k30oH23jW05HAtLopjyzAI5kbDx+tfY397AWMnY2DStRpNhLvcuk90WI4wVjlDdbicKJM8DKGutKI9OtX7lr//iz+Tz+Zk0Sa2QCCuyMSR7wEK5pycthlOqwlGE4XDPn3Lxc3lc1ycZ9Gh1W/iFPFEY4jgeR06eJklBSn2Xpv1dcgBrDK7rMoj6xN0OjcY+7XaHicmpbIFCnFAZHaVYLPDCt75Fv9ulWCllXP1+yNLSIt/8yrN8/TefwUkHpCahUC4OBaoz0OmNNy5z38WLjI5PYozAcwNSo2l3uzQ7HXqDPt1elzhNCHI5HMcZIn7DtXZKsrO9zdbGBrlCHsdVXHvtFYQ2eMqn1+szv7iQbRe1gvGFedrtFnsbmwTSJZfLId0MAs+2gaQICd39fXKkEDiZRoFVh5vFlesQdesU4y6vfOH3GDt1nuMXLmHSlPrWBpWxkcNV9u8iHmXzQUGEcfzG5MKFf2htFuwUkArpPOcF3oP9Qd9YtLw7UyPvztUNJ0UOOmCOlLRbHTwvh04tIyN5lJLs7e8hdKZzX+/1mZ2dO5w2iuMYaUH5ebD6u2KMVkqqo+NsX79OoVikVq/x1uuvcenRx0jTlDgKmZ6f42J8iRe/+Q3a/T4PvfcxdJTS6ff4xF/4Bb7wm79FHIZceeGbvPnyC4zNL3Dq/AX2dveZmpniyIlT6NQQxgPW7mzQ6/WxUhLkAlzXxVjN2s2bGJ1w+sRJFhYWiMIoEyC1ljSJMElE1OviCE2QL1DMF2jUavT39thZXmdkajTDFITk+P330d7ZYXd1jeZWG1cKAtcjXy6RC3wELlGvzfrVy4x3m7jj85QmF3CLeWwU0as36OzcwYth4uQlTl24nzROyBdLKD8gDkOE63ybizVWYpFG+a6kL750uG/jcPEX5tNRFP2yJZXvQvW8K44m7kpUp8MlB4WgjFJZAwcMzW6bXJDDGkMURYyMjqFTMvfdibBpRCVXxAyner/b8EKQz+EHPuVyhcrIKDdv3Wb55nWOnjhJFEZE1lKdn+OBSw/x+d/9HY4fPUZlfIxWu82IqvLeH/sJ3njlJR5++D1sb6yzvbbKv/vGC1QXF/iZP//n6LW6rG9sECUpxfII0wvzyGEypaRkc2uTVGscJXnplZfY3NrkoYceIo0NVgqCwKeNJvAkta0ton7EkfsvkS9ts7q6wosvvcz9Dz9IGoUEns9ItUJxcoL8+AhJv0drr0bYanHrpRcZ1OqcP3+OqYVZmr0uJoywOzs0Gq3MAPoDTKpxTcpyo8nFn/yTjI6N049T/JxHUCwy6PcpVqsY/fbLpTJsQCaDGKz99D2iskPtAXfwjX6vs+kFrrQZKDvcxmmHAd89dEOpGbJg2m0C1yeJE3L5HNoa0uGItcp56DRBCE2+PEqqM36L57qkaTpUt/jOMcAKMDbF8z1GZ+ZotTukxnL2/Hm2trfodtq4QbZSTnoBU0tHOHv2NDfeuIznezSbTXSSkAt85o8d5dbONmfe8x4uPfF+xian+PBHf4KV26u8fvlN/FyehaUlyqMjpApiExOn2Wx9s9Vic2uTfL7A+PgEW1tbPPflLyMcgVAC6TnDnUSW62++gWMtaxt3WDpxkrP3PcD0xAz9XszpSw/jj46xtr3L2todrBXIXI6J40eZPn8WZ26GmUsPcHX5No1Wi/JIlWKuhKsEXjqARg3HxAx6LdbaLY498gSV8SmixCIciUZQLFfod3tI+e07haxNbOAK2e8MNmmm3zpwDFIIYa21am7u4T6SzxYKeYQQWojhuJh1MqGIIT+NezDybq83ZP0KXC+HAaL+AGEzQkecxPjKx3Ek1qbYVKOEM0yivveQo0KRxpbZ+SOEiUYbSxTFHFk8wtUrV7Kk1OhMoSOX48wDD9Btt4nThILyCFtdTKqZn57DaM2bb11j7PgpbKXKWzeWabY7nDx7jnJ1lDg1JKlBaoE0EikkURxx8tRJpmfn2NrdBQmTUxMMwj7Pffk5hATXcxGOYndvl/ruDo39Pdq1GsvXbzCzMM8D73mM2s4ez//+N1g8eY6H3vsBUAG3lm9nLWRteO2V1ymNTTF18hxT5y9yY/0OFkmS2mwwxJUkZsBqbYdOscrpD36E4thYppEkM3UQk+rsfbQ7oM07xKXBILSfD7DCfnbm4sXeUCn07TJgFvuvhypS8u56tqz8s0PcWxuDlJLBIDvoVFsqlUq2rtV16fcHGUlCken9JJq127dJBmEG+wqJTocQ5vfTuNYWv1BgdGKCRqNOnMS4rkMu8Ni6s443jNMphuLMNCMT49y5eoNStcTlbz1PGoVEgwEP3PcAzXqDLz/7HF6pxMT8PIunTmcbvtN0iEqKA0GUQwWeNDVceuASgZ9jZ2cPbSyjo2NEUchXvvoVytUKfuDTabaIkoRep8vq5bfo7e5x7c3LiHKOp37qJ/FLBT73W79Fv93j3MNPUCpMs7dTo1lvkMQJxWKRbrfLxNGjqNII67dvUfAF7W6LtXqLfZFn+tJ7OfH4+8H3iUzK25a265SgUCHUHhtr63iee7gm98Dbx3GMRfyrb1saJYTQ1iIanRvPdbrd27lcIK0V5vDmDyHJA1EkRzn0O32kFSgpKRRKWGORUhLGcTZsIbNt4MIO158YMFbgDJc9aq2/69DmvevgwiRm8egxBuEAYTWNRo2lpUV2trfQSQJYlNZI5TF34gRrt2/jFQN6UZ+bV64gLRhjsVIRJilPfOCDlMoV4kH0toUL9zDFUAiUEMNhVXjs0ceYnZljY3ObNLVMTExRbzR55Y3LzM7MsLe+weMf+hAf/Omfpt7vcP3KVfpbe9x45TUGvQGPPPIIJ04e5xtf+Spbt1c5eekRcPLcvH6LsbFJXn/9TfZrdZrNFm5+hK9/9Xlubu4yqEwy9cD7OP74j1KZWsT0QpzYEmgPOZTwP5ga1toyc/QYe7s1kkFMPpc/aF+bIAhkt9e/PXus/9xQHNwwrAAA+Ht/71lnaupjyS//jb8yVS4U3x/3E41w5UH55wqJsVkrUhhBc78F2jI2PgVeDgw4yqHXblHf26MyMUa/3cHEKdWJCSojYwjloSR0ey2CfOGQRPr9IEO5XAGsZX97g1wuSwxdL6Db7zFSHUGnOutMKkFta4fq5CTNWoOo06fR7nBrc5vF48c5c+ECncEgY/TydvpMFvbugiZy+AiZJbyzc3M4jsvNW7fwfY+xiQlur9xiZmKSfrPFV7/+DZ786Ec5feE8r11+HWsFBeVTq9VwfI+JsUmmpqa58uabdLsdzly6yJUrl3FRTM7M0mq3cXyf6SNLXPzRH2fq7CXGl07g54roNMUkBjVsTx5O6h8IhdmMJOrITDFla3OTJIrwfJfA93WxVJRhOPhfytVLn3/yySedo0ePmnesjXvSAGgx+H+3Or0Y6agDlWGExQxXdTlKEPa7RIMehaBApViGNJv8MWlCsVQkikKstpnIsc3AJKUkWD1MUAxRHL1N3+67D6AKwjhi6fgJhOcSJhH7e/uMj4/TbrWJ4wRJJj2TC3KUxkbZ2d7i2OmTXLt6jUYac+bi/VQnJ2l1OzhDYSXzA0zZHIS9Y0eP8fh7H6fRarG7t8/k9Bw3V9YojI7ysZ/+OC996+s4hRI//1f/KpTzdMII04u48cYVVtZWEFgefewR4naHK69f5j1PfIDVlVUKpTxzx5Yojo2RHx1jdG4W6btEYYgerqx3hiH5XYkqgE40hVKFQnWc8el5pFtgb7fF7dvrant7L8wH5f8V4MknnzTftjdQCGHsM8+opaX33Uq1/d1iuSxApGQTXWiRCTpLBM161u0qlkZotzsMF1uQak2xXB6idb3hS82WG2SavtnQR6k0giddFBmT2PU8XDdLJt/dEA6Ffjhy4tSwItB0Om0qlQr7e/u4nou1Bkc55MsF9re3IRcwd/YMT3zkR3ELeXpDwEpY+32mod9uBP1Bn9HqKE8+9aEM6u30ibSlqw3tQcT7n/owr776CoM45qef/tO4pQKdfp8cks2by7zxyivsbG1x9r77kGFKY2uPxdMnuXr5LVyhCMOQleVlbt24iRiWoohsN0EGoGQwvJDy28EekS31PHb8NCfPPMCxMxdZOvOgPnr2QbGx2/n0yPTS7WHyZ959ceQnDmTj9T9KkhhjM66nItvcqWRG79pc32Vqco5avTFU3rBYK7EGXC+gkC/QrtdQIkuwlOuBGLYmhcCiqNdbrG1ssLy6zq3bK2xt72T0as97l6UImRdJ45iZqXnyhTK9/oC9/V1GKhV63Q6JSUmlxXqS0dFR6rU615bXefITP0uvH6JjA9JBI7FD6VT1B+DASimJ4xhh4dGHH+HC+fPMzM1x5r6L7DbbtLt9PvjBJ7lx5Qob62t86Kc/zsj8FHutBkU3IO1FXLn8JtubmywdOYLnBSjpYLRlb3MTz3PwXEWzUWf51i2ENZmIhdWkymKUONRmeLfendWawHPp9jt868VvoTEiX6pw6dEn/sd3q7vl213t09paKxePPfjlXq/31VKxIFBWazJRR9d1WL15Gz9XIMgVUMqhXK5gdNZJllKQxikmNTT3G1grSKw+1Dd0XId6vcHGzi4yn8MtFiiNjODn87R7Xa5dv87a+nomk+p+e2dLiKyyOHnmLIMwQmtNs1mjXCyzu72L67iZJJwb4BTKnH/oEs1Bj2TYirUHXczv4fmNgFRm/7bfISRZa0mSmHKxxPzMHL7rsTC3xNW3ruG7Ae973wdZXVnhlZe+yaNPPcXS+ZP0TLYlXHd6rFy+TG1vi0qlzNGlo5SrVVbX1tBRnPX6laTVbnL95rWhuqrDvfLQ6h3v44DqnjX3FLVajUajrsulomw0Gl/LueK5g9UA32t1rABQQvwDpRDGGoyxuMph0Btw9ep1zp27QLPeZHJ2mlinhwcsHYf92j6O8uj3Iga9COkIjM3eQBhGbO/uMjU7h+N4CBRCKnK5AlNTM8zOLtDvR7z+xmXqjSa+52cJj8nKQWMEcaKplEeZnJyh2+nRarTI5QIG7RYmjHAcxfL6BqcvPUyuUMRqmyVOB8Z/wJy9p19+ODVosyaUMXefA6FoK97OvddD3VxrDEmqCaOY2bk5uv0++zu7CAtPPvVhOq0Oz3/ty5x78FEWz5/FGykzMzfH5tVbvPXcN2ns7KMTzUMPP0Iaprz8+98g53iZaonjEHa7rNy6CSbzwPe2Zd7l/iMcQS8c0O50mJ6eIYxinMD/b94G5343A8hKQiunn7/ymXar8UI+FyidaF0Iirz8wiucvXA/xoLn+7iBn+n3CXt4K7a3txBKUSxWWLm1QuD7WKNxXJe1jQ2KI1WsyMIFCLSFRBvCOCVFMDk7x+T0HKur67z11tVsF5HjZYaQyUwQRwlHjh4jjjIoutlo4PkeO7vbNOo12t0eM3MLhP0YRzooI++ZtTdoLNpmeOfhAQ+b9Nbe/e+DbFsP84VUQIIlAZIhyyajXWUsnNQYFo8scfPW7WwSaRDxgac+jJCKbz77JY6fPsvC2VN4c5O8/8/8Sbaadb71la+ztbFFu93lwx/5ceo7e6zevo3v+ZjU4CmXQa/L+trKUCbunrV94tuWQiAdwZtX3mJ8ckovHT2mOp3u16ZHSp8/2Ar3/W4PF+Lpp7Uy/KpJU3JBwMb6BlJ63Hf/A2zvbDM+PZmtNhNZPHWUot/p0m13SaxldGKC2u4+gzBEKUm726UfxpTLIyQmxUhz2Fc3EowSGAk9rZGBz/GTJ8BxeOnV12m22wS5YOjisnFpL8hx/NQpGs0m/W4Px1H0B31ur6ywePQ4KRmj5oArL03mNlM5JEgegD1aYI06RDuzNVLZI+6RZdY2GwvN2LdDHr6QaCmR0qKkIE1TpiamiI1hd28P1/MIewMeefx9lCpVvvLFLzI7O8/UzCwdE/Onf+WvMXZskVtXr3Hn9gqJSfnoz/4U7WaTfq+PKwTaGpTvUW/U2Nq6g1SHAk93uZNDx+3lAl578zJ+sUCuVCSMIjsyMvJ3vpu8iPwOZZe2zzyjJo/d/+U4Sn7bFUKtLK/qD77/w2xv7TI2NoZSTpbtxxG9Xg+lHPb29jP1bqFQjsf8whF0kmXmO3vb+MUcWg0/VHF3qsUeCiZbdGIARRhrpqbmWFw6yvVbt7m5soJy3WylG5IkSlhYXKRUKdHtdul2upRLJTY3tiiVskmagwEKwVAG73BNwb2snLtLF96ZVdtDAqTECgdpJdJmOwYOVDmH4iJDbQRIdMrc4iIra+sIpUBmaqDnH7zE7Mwcz332s4xPTLA0t8Cbb17miR/9EPc9/hi7axvceO0yhUKJubl5tu9khw0Zzd31VAapGz2UtrPDHj94gYvjKV585WWscllYOqJTa1Wn2/1UKec++8wzz6h3u/1810mgT3zCWmtFJV/4WzdvroWPPvwUUaRtrzdgbHQ8y+6lpFmv4zgO/UGfWq2RJWFWkaQCL5fHdQPCQcje/h7FkRKRSYfxd0i3ltnkrTWG9fV1bt28Qb1eA6UI0wTpuRw/dZJ2v8eLr76K0RltW1hBkmrOnr9Au9MmiSJ63Q6lfBFU5saVFbgWnOH2TzlkAB/oA9l7JFgOtqRY3v4YCxpLiiHBkAiDFplqJ0Pp1nu5+IlOGRmpkhjN3n4tk6mTDr3ugGPnzjA7t8DnP/UpcpUSZ8+e4/LrrzN/4hjv+dhH2Nuv8+ZLr7EwN0/c79PY28ta0sYMw1G2qdVxsvE53/fxA5/deo0vPPcsbi7P0tETNjWWer0eFgrlv22tFZ/4xCfsd1EI+c4rRwEZTB6/Pjt76teqs/NqfX1NT0xMZC5UQK/Xw6SaQqHI9tYOyZD9yjC+amtRSrBfrxOlMV4ux4Eg1UEGK4YawWmUMOh0sSZlb2ebwWAAjiBBE+mUuaUlJiYneePyZXb39vBzAWlqKBQrLCwusX1nnTiJ6fV6CCc7lAz+zWTerl67xvVbN+mFg8NFU2I4Kn7waCypsGiRuf2DeQBlLS4pSmhcNK41SKuQ1h4IhrxdLh6YmZ5heXUFqTKDU0rR7w44deEci8eO8Nnf/vf4Xo77Lz7I9avXKI2N8pN/9udZWd/g9rWbLMzNsruxicXiej5CSHY3d1hdWWF3b49mu83Nmzd59rnn+P1vfoP548eYXzpKkqRaOZ6q7dd+7dSR2beGKwG/I+ThfG8lESuBv3/n9bf+dKlYPJUvFk2aJlI5Lq1mh1y+RBKn2e2XDq1mm2KhiBz+I4SkN+ghi5XDfToHEywH8+7WQuBlSxHCfjaObVLL+fvPI4cydHGUUCqPUAgK3L55k2a3xYnjxwnDmFPnL3D9rbfY3d5GumqorJ01eJI05c7ONrG22EHErVu3OXHsGPkgd6jAbYYSDPaeETlhs36AtEOFHqsQ1txTKuphLfbtGxaSNGFkbIw7G5s02x0KhTw2zUJhvz/g9Pn7kSh+79Of5iM/8VEunL/AG6+/xoUHHuAv/q1f5vd+/V8xogs4wN7+LqnNGENYiLe2iRONRuA5HoVSiYcffYwgl6fb7ZlCsei8+frl6/t31v7+8OzM99AI+q4UcPvJT35SCCEGN65d+8/Gp6dAZuuKjIYwjBmpjlKvNzBRShIlQ/VrleHSrkJj6YR9lO8dyswedNzswXyjNvieT7FUotftMD0zzV5tn+Xby4ej54JMn9g6ipMXzjFIEl565RXiNEU6Du/54PvZuXobJ04yVeyDDVv2rrKpUpkq2Mbm5vADtYfcAz3cLPpun5A9fMThk/UL5LvmVnbI/y9WRljb2MDYDCXVgJAO3d6A4+fPMz89x6f+3W/h5nOcPH2ay6+9hqtcPvYX/ix9a2g2G4T9Ae1+n/XNLdr9AV6hQHVqiqm5OapTE0wvzFEslQFpc/m8iaLQRlH4V59++unB8Ozsd2+5f4+vT37yk/bZZ591PvSxjy7/8t/4pXIQBE8ksU67vYFMkoTx8XFu3byJSAyN/TrFUgnPdZFC0o86JFITKYfq2CTlkWrWTubuEkdlsm2cqdaMTUywu7tLq9NianaGTrtNs9XGC3xy+XzW9bQWbQzVsVFcR3Hj5nWMNswvLpJGES9/6wUuPP4IWCdDL4eAUqvdyvINqYjDkFKxSBAEWYdzmJOIe+juBxXBYUV4j0qbPVgNcIgv2LfPi0iBMaAch739PcojFQZxTGqzkbdkuBl0amGOzmDA8s0bnDl3niRN2bxzh5m5OY6eOcvrr7xKq93j5P0P4AY5wjCmG4a0ul16vT79MKTT7VGv1YnCUI9URxyTpr/24PnT/+TZZ591Pvaxj+nvQyXse389+eST2j7zjBpvtf721ubuqyNj406ttq8r5RL9bodBp4c2hiiOyQUB2mj0cCVrvdnEGoEjnbtC08MaVlpIFSQyc8U6Tnj8sfdSKpa5s7pOIV8iTlKWl5czlMxk27OsgEEcky9XOHH6HBub27z2ymtc/MD7GJ2dod3sZGolAlJjGJuYoFSpoPVQKUw4rCyvoIc8gHem/nLICzDWDkvGd8EI7tHqZ9hY0tl+LwwGbbPyGZ29r4y0kWaaycNKqd3pceG++1Gez7Vr11g6ehRjBeur6yjP52d/4ReIkezXGgS5PFMzs8zOznPx/gd44L77OXXyNAsLi5RKFe0HvnPzxo3X33hx///yjLXqySef1HyfU17fp7potnI83G+fjXXywrWr13MnTpwQWxsbYvvOFmGvn+ngTE5mJZhUtHt73NxaZu7cBY4eO8ns3DyJtnc33h6UgAdJobUoIfFcj9dfe43VO+vMzM3iuB6DMCSX81mYz4QftNaZNxGSwPNYv30bEYUgwK+MMDE5R5j2MUIihjX6rRs3SZMU1/Go7e9x5swppqZnCIfbw9Vwv+QBBpCKd98dKC247/h1LbPRK4bCTsIafMfl+rVrLMzPkguCbN5QfrvBuY7k1Zdf4qGHLpEL8nz961/nzPnzeIU8+7u7PPvclzl16ixxEjM9PcXc3ByJ0cMl1v/f6q4sNq7rPH9nucssnBkOd0kkRcpWvMiJE6/xJlGJHQRQnaKyha4oUDTtW5GXOgFaVFb7lLZB39qHFkgboDAiJUaBIEUax6EK1ImdBrYKUba1WBaH4r7Ncufu5/x9uHeGQ4qSJVm25QPcB0rEYHjPf/7zL9//fUSWaZHgvFm05MOMsXc75eFviQdodwuJhN1beOfs2Xe/3tfXw4UQanllNaGGrTvI5fIdaloagnOsV6uw7GxaedscNNEWyXsSyVh2EPr43Ofvx4MPfAFLCwuor1eRtzMIgxDvX3wf83MLybSMkFAMcMIAw+Pj6O7txzvnL6DpuOmIF2vj40zDxK4dO9r8x5lsDssrCV3Mplk/bE+U3kkru1ES3pjVbxtCGlRSW16Y0qqn2FDuadcOWkpfHCMjY5iaehumZWJ09ygq09OIoxg9ff3Yd899qFRmYFl2QsQRK8RRDD+MECmluBR8eWXl6+nmi+vdfNwEI4giIvnQU4+/lM3k/l5wLptuM47DCCoMkcm07tT0ztQEp+nCsHJQauNy3cp4ekX+zRmagYfBoSF8aeIgLCmwMDcLU0iY0sTC3AIuvT+NKAwg0pfcCDwUhgZw59334vyFCyn+YGNzlIpRKpZQLpcQRRFs28Z6tYogCNo1dmKbN593ZPjtgDX9kjEIMTbKxElonDCJtAScFCnEFMMwLGhi0EwkwSZrdUWT6f4wjNHTNwDGDSwuLGFsbAxRGMBruvDDEHfdey8y2SxW19fhekHSdwEHIONSuSSr1frf3rlr6PtEJK9W8LklBtAygsnJSdk/tvPPp96e+kFPuUc2HSc2LSuRSOUMEBxMJLVyK5Nr6/Jez51DHZXBMAzBBMejjz+GPXfswdzly3CbDvJdWTTqNbx3/jyadQeGNCCEQMP3MDC8E3Y2C9/3wDvcLQNDTBp9O4YgTAOMA6QVqtUqDLkRn2y9INlWNy/SmgElTJ6KAEUcingbldMixkzxlRBmWszRhFhzhMQR6aSRlHgyhlgnvEZnz58HAIyPjWN+dhZScgSRj4cfehCNWh3VahVLS0tgnMfd5S65ulb7j7H+8jfTkx/fBFXsjTPCHjhwQB09epT/43f/+Q88z3tDCCnzXfkYIHCW9Nk5A4gL5PLFBBFM6rpCjs5ImxiDAqHpexi7Yw8ef/JJhGGAudlZ2LYNyQQqly5hdXEZNhMQimBKA/lcDq7rIuHBpA6YuYZpmhgaGoSONWzTxtraWntcrbM0vVWGdZNOAtuQn080Cih5WJpy6qQ30KjXYZsZGDxRAkn+P33S7ExRwgccKY1iqQRNwOLiEoaGhsABeI4HaI1SsYDx0RHU1tewuLwYN9ymdGqNX7H6+u9cT75/Kw0AjDF68cUX8b1/+57vNNd+M4iCqZ7eXqmVilkHeUSsNKSwAK06OAWug3E8fVRa6ybO4HoeMrkMntq/H8PDu1CpTMNxHGQsGwuzc5iZmQHnDJaZgE9qTgNcbhGJYInIdE+5G9lMBlIacOqNdjZAV+mybfcdFaPUnW+UknWHHqHgDKsrK+jp7UmGNHiL9p02STyqdt0g8Sg7duzE9KVLAAOGduzE2tIKbGnB9zzs3XsHPM+N7UxGzsxUpk6deudrY2NjfmtPPjYDaAWFmjQ/dOTIQl+5/EwURudy2ZxkjMXSkIhVlNxVjCWy6EQfipGW8aRW4Psu7r77LjzxxBPQIMzOzoKBUK/VceHCewiCAOcuXsDlpQUIy9hmQCL5ube3DCk5Ij9A02m2tYq2VUZhN8aZL4SE02giiiKUSkWEKt5SLUza2kkZRrUJXOK0ruIFERyniaGhAYRBMnsJMJiWFd+7b5+sVCpnzVLhmUMTjyzcSMR/Sw2gZQTHjx8X+w9/dd4Nmk97gf9ub7lHckFxrBXiSCVgTQUwujkI1qargTNoLlB3PVi5LL74+GPYd98+rNfqmF9Ygtv0cPbcOUxNTcF3vZYowhVoHpViF3P5HDRp1KpVGAn6pS2eq2+SMZFIwzBNVCoV7BjameAF2AagxGAcklFaUFVpOyrR/eOptE2ptxeXL1+GFBzdxSKqtSqEELFhZeSuHcNn52amn9l/zz3zaZdPf0i6+A+3jhw5oo4fPy6ePvJsZXnZORip6IyVsaSGihhjEIxDq0RF5FZQUhNLQJGx1vB8H/2Dg3hq/37s2DGI6co0XnvtNTz6yCMY3rULruNse7KJMTDBkS8UYJgmqrVauxLI2j1gflNiPKY0UF1fRxAE6OsfgB9Gmz5qQ8a1Jfi4UYJmSHoXxVIZK8vLAICB/j6sra5EpVKXdF3vTKiDg9/6xjcqRCSOHDmi8OH1Aj78ahnB4T89PL++tvZlPwhfz2XzhtIqZkhOHON8+1r7TZPTJQDNKAyh4gj77tuHZ589hGq1igcefBAMgOd54NvMHrReerFYRL6rC47bRKTiTeCKG301rDXSLgycPnUKI8MjiFUMCL5lvJY2KfBqtkESgRTzmMvnocGwuryCUqk7LhdLxupq7Rdetfnl0b6+uWv19z8RA2gZARHxiSOHFsKsnFhbb7xc6MpLTbGK45CuC415g/I0CgSVgjddP5GiO3jwIIb6BzA/O4cojFJELV1JQKE1pGmgUCwiDMOE07CVp7doF1NCCKEo6Vmkz3YM3TwmZAwTC3NzWF9ZQ7FYTAi0UuAL2DZcS5xBEoNIyYAUS3h8BCN0FYo0PXNZgUNms5kTv/3c1740NjawQET8Vpz8620H33BMQEeJswnmAzh84l/+/dsZ234hYd3SiiWEFLgpTupryddpjYxt49LFSyh0FeH7PsIoQhSE16BMSaL+QrEAwTlq1XV0d5cQBQlgRZMGeFIebtmtRhL5dxaxWArX5yzRQJ6fm8Vd99yNwPdh57Id8rXbaSuwdHR7o6VEDIjCUPX394vZy9MCwN+Njo68kGIu+Ye98z8yD9D+s44xTUTs6NGj/Pk//r1vLi4t/65gvJ61syLVn71FX7w1CsVhWxZUrLC4sIjdu3fj8mwi2tR03WuDHVLDyWWyqFarKbPWZuJl6oACb5shJnw2sG0bFy9exMDgIEzLSqRxP2jpzalvgoDWcS6XE7l8ttF0nN9njL1ARFxrzW715t9yD9BZJwBAk0cn5cSxiZd++KP/Oh3H+l9L5dIDy2tVTVqDXS3v+uCmFDgAwzCg4hj1ag2kCRffex87d+5EHMdYW12HlCY8z2+zj17ts4SU6O7txkylksjQi41KkE5VOzpPZ8sQOkmepJSo1WsIwgAjI/swdfo0mBRQLBHb3i75YR0klARAkdZMCPSUy7LZbP7acZt/dPDgwdNpeTfGR7Q4PsI1cWwiPnr0qDz8G1+ZGizmnqzVnG9blsWzuRwnreOtxJSMpXeiZujUSKb2dFgiW28IieXFRVx87yKaDQfV9XW4rovxPXswOzsHADBNE67rIgiCbQPBVHMbjBR6ymXERHBcF4KLTWlgCywStws/m1NEokQBfWlpCSMjo4iVQkQpB2KqtH61w5+gjTVpreNsJstt0+K1RvM7r//P3BMjg4OnJycnP9LN/8g8QOc6duxYnN5dHoBvXVxZ+bmVyX6nu6e8r1atQSmlOE/wr0mzJUkZwTZ8bir8lQhGr61jfn4euWwWu0dHUSgU8NapU7j//vvRdJqo1+tgUiQTOFrDcRz09PYiUmqbeIBBaUImm4NtZ+E4DgpdeehYte953dmoYpsJc4gIhmFgZWUVpmmiq1iAiuNNI+dXjDZ1ZAGKtOJCiGKxKF2n+bYOoj8bHOx+taP9Hn/U+8PxMay0lcwmJyfleG/vT6f/b+Vhp+H8jRAiKHV3CyLS0KREygyqtIIX+Ah8H57nIQpDNBsNTJ2eQqVSwfDwMIZHRmAYBhYWF+E4Dnr7+rC4uIBIxYgZIdIKBEK1Wr16lY8xKDBwaaBYLKBWXYdgfFNjKAn8aFOPoDNZVHGMpZVl9PX3I4rjRB4vTrgP2l3E9Pfj1Dh0AvPVXaWSkIb0Gq77129NX3h4cLD7VSIS6QiX/jj2RuJjWmlcEKddKw/AX51dXH+ZcfcvM5nMYcswUF2t6uWlZarV6yLUYULTLiQaTgNOrY69e/dibGwMKk4MJJvNYnZxHnYui1DFWK3XQUKASCAgDc0FqrX6BybwmjR6enpQqVQQ05X0KleLH2zbxsUL78GyLJgZG6EfJEzePJHJ1akHkWCIowj1alUN9fchn88LRYTAD34QxMGLoz09Z9LPvGX5/W3lAbbBFDAiEp8Z6D61qyv/XOgFX2nUnZNziwu81nBEEISaQygORivLyxCM44n9T2JszziCKIRCgqwxLBNvvvkmDMtC0w/g+kEbgKk1QRgmXNeHCqNrspEopVAoFMAICP2gnZ59EGdyHISYn5vDwOBgworKk0ke8BTISgSmiQQx5bsulcs9olAoijCMXws8/+nBYvb50Z6eMx2nXn3c+/GxG0DLG7RmEI8TidHe0k9He0sT1bXVQwR9MteV5VJKsbq8wnaPjMSPPvKINk0LfhCkqRrBsm1MVyp444030F0uw3GaiFQiPddSMxfSQBwruO6GeOTV0kHbtGAaBpxaI6GxuUbVklIW00qlgoxtI5vNtrV+ldaIVTouTRRLxlmxUBAgMCHEyabj/lZvKffEYG/pZ0TEWzN7N9vN+9RcAdcYPsFxIvE8oBljPwbw45/98pdPL68s/ckXH3v00PBgv73meFBhoFvDKgA4acLrr7+Oz372c+AMcAMvVdbqUDFND3K1XkOumMDVrlqEYkCxWES9XkPvQB8QX7strLXG9OUZ7Bkfb5MxMQatldKcc57N5bglJW/WncBtOD+qVxv/dM8doz9veY/vay0+iRN/WxlAu4ycvojjx4+L559/XjPGXgHwik+0d7nu/CHj7HA2n/+MaZq82WzCkFK/+dZb2rQsvnN4J3M9jynFsIn0LOFWhiElGrU6xOgIIkRXd+cpIOPyzMyW2v0VozLIGCbmFxagwojyuRxprbUCcduyuWlaPJvLgWl9rlGvvyyF9d3+on0u9RypoAdTR26Dzb9tDKCzn9AyhDNnzpDN2DkAfzFFdKxQax6MwvA5xtnTvh+MrK2u8d27d+PChQtQSitNnKgtp5U29lK+4Xq93nbRVz/RicAEGEMURVfGAUkNm0hrEkLQ9KVLrFwui0JXgXWXi9zxAsRRXFFh+EqtUf1hOWO+yrJWmPw9JIATSE+8up3e+W1lAFsNgYj4yZPg+xgLAfwEwE+IKP/KL371iJD8qyqKDzBgn7BMK2Nmka01QDph7tBaE4i0aZpYW1+B53lMSsnSXgTbTk3bkgaZpgnP98hO5hhbjTouhGBSSpYvZtGoNxBGMXp6e/0ojM7UG+5/E9P/KQr513exfLP1mZOTk/LAgQOa3San/VNjAFtiBN1ynem/OQBeTR/8w0sv7Y686CHXWftCEPifF1zcRaBB07IsKYXI2RaaTh1hGKJQTBpF2MJMxtKIXRoGKxaL0JFixYECwlS2PgpDRFEYxEG04DPv3PT0pf916s23uvZYv94z1Hdpi6MQJ06cQHqVxbjNF8OnbBEROwHwvpMn2cTEhNrKlHJ8cjIvmT0MzfaC9N6MbY7Mz1XG7twzPjh+553dvu8XGGNZMMYZYFPiEnwQweTCqVVrjXq9Xh0dH5v3o/B9yfm0JrxrSHaBd3XNDDHWvLKsT6KNHvuEovmbXf8Px4KK62C0XFEAAAAASUVORK5CYII="
+	-- Embedded badge image (circle artwork, 128x128 PNG, transparency preserved).
+	-- Decoded at runtime into fkergod.png so the single .luau stays self-contained.
 	task.spawn(function()
+		local LOGO_B64 = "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"
 		local function b64decode(data: string): string
 			local enc = {}
 			local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -3640,13 +4203,13 @@ do
 		if not okDecode or type(png) ~= "string" or #png < 100 then
 			return
 		end
-		local okWrite = pcall(writefile, "fker_runegard_badge.png", png)
+		local okWrite = pcall(writefile, "fkergod.png", png)
 		if not okWrite then
 			return
 		end
 		local assetUrl = nil
 		if type(getcustomasset) == "function" then
-			local okA, u = pcall(getcustomasset, "fker_runegard_badge.png")
+			local okA, u = pcall(getcustomasset, "fkergod.png")
 			if okA and type(u) == "string" and u ~= "" then
 				assetUrl = u
 			end
@@ -3695,7 +4258,7 @@ do
 	subtitleLabel.Position = UDim2.fromOffset(58, 29)
 	subtitleLabel.BackgroundTransparency = 1
 	subtitleLabel.Font = Enum.Font.GothamSemibold
-	subtitleLabel.Text = "RUNEGARD SCRIPT VERSION 1"
+	subtitleLabel.Text = "RUNEGARD SCRIPT"
 	subtitleLabel.TextColor3 = COLORS.Muted
 	subtitleLabel.TextSize = 9
 	subtitleLabel.TextXAlignment = Enum.TextXAlignment.Left
@@ -5210,6 +5773,36 @@ do
 		end
 		updateStatsUI()
 	end)
+
+	local hopLogCard = makeCard(farmPage, 3, "Server Hop Record")
+	local hopLogBox = Instance.new("Frame")
+	hopLogBox.LayoutOrder = 1
+	hopLogBox.Size = UDim2.new(1, 0, 0, 0)
+	hopLogBox.AutomaticSize = Enum.AutomaticSize.Y
+	hopLogBox.BackgroundColor3 = COLORS.Card
+	hopLogBox.BorderSizePixel = 0
+	hopLogBox.Parent = hopLogCard
+	addCorner(hopLogBox, 8)
+	addStroke(hopLogBox, COLORS.Stroke, 1).Transparency = 0.45
+	local hopLogPad = Instance.new("UIPadding")
+	hopLogPad.PaddingTop = UDim.new(0, 8)
+	hopLogPad.PaddingBottom = UDim.new(0, 8)
+	hopLogPad.PaddingLeft = UDim.new(0, 10)
+	hopLogPad.PaddingRight = UDim.new(0, 10)
+	hopLogPad.Parent = hopLogBox
+	local hopLogLabel = Instance.new("TextLabel")
+	hopLogLabel.Size = UDim2.new(1, 0, 0, 0)
+	hopLogLabel.AutomaticSize = Enum.AutomaticSize.Y
+	hopLogLabel.BackgroundTransparency = 1
+	hopLogLabel.Font = Enum.Font.Gotham
+	hopLogLabel.Text = "No server hop records yet."
+	hopLogLabel.TextSize = 11
+	hopLogLabel.TextColor3 = COLORS.Text
+	hopLogLabel.TextWrapped = true
+	hopLogLabel.TextXAlignment = Enum.TextXAlignment.Left
+	hopLogLabel.TextYAlignment = Enum.TextYAlignment.Top
+	hopLogLabel.Parent = hopLogBox
+	Timers.hopRecordLabel = hopLogLabel
 end
 rebuildEnemyDropdown = function()
 	local items = {}
@@ -5419,9 +6012,10 @@ do
 
 	local profileCard = makeCard(settingsPage, 2, "Configs")
 	Timers.PF = {
-		file = "fker_runegard_profiles.json",
+		file = FKER.profiles,
 		ui = { rows = {} },
 	}
+	FKER.migrate("fker_runegard_profiles.json", Timers.PF.file)
 	Timers.PF.read = function()
 		local out = {}
 		if type(isfile) == "function" and type(readfile) == "function" then
@@ -5444,6 +6038,7 @@ do
 		if type(writefile) ~= "function" then
 			return
 		end
+		FKER.ensure()
 		local ok, json = pcall(HttpService.JSONEncode, HttpService, Timers.profiles)
 		if ok and type(json) == "string" then
 			pcall(writefile, Timers.PF.file, json)
@@ -5564,9 +6159,11 @@ do
 		if type(p.mineMoveModeIndex) == "number" and MOVE_MODES[p.mineMoveModeIndex] then mineMoveModeIndex = p.mineMoveModeIndex end
 		if type(p.farmTweenSpeed) == "number" then farmTweenSpeed = clampTweenSpeed(p.farmTweenSpeed) end
 		if type(p.mineTweenSpeed) == "number" then mineTweenSpeed = clampTweenSpeed(p.mineTweenSpeed) end
-		Timers.PF.copyInto(selectedEnemies, p.selectedEnemies)
-		Timers.PF.copyInto(selectedOres, p.selectedOres)
-		Timers.PF.copyInto(selectedCraftCats, p.selectedCraftCats)
+		if not Timers.hopResume then
+			Timers.PF.copyInto(selectedEnemies, p.selectedEnemies)
+			Timers.PF.copyInto(selectedOres, p.selectedOres)
+			Timers.PF.copyInto(selectedCraftCats, p.selectedCraftCats)
+		end
 		if type(p.autoCraftBest) == "boolean" then autoCraftBest = p.autoCraftBest end
 		if type(p.autoEquipBestGear) == "boolean" then autoEquipBestGear = p.autoEquipBestGear end
 		if type(p.autoEquipBestTitle) == "boolean" then autoEquipBestTitle = p.autoEquipBestTitle end
@@ -7730,7 +8327,7 @@ setAutoFarm = function(enabled: boolean)
 				pathState.travelGoal = portalPos
 			end
 			setActionStatus(label)
-			return moveToTarget(hum, myHrp, portalPos, pathState, false)
+			return moveToTarget(hum, myHrp, portalPos, pathState, true)
 		end
 
 		while autoFarm and not unloaded do
@@ -7833,23 +8430,43 @@ setAutoFarm = function(enabled: boolean)
 			-- switch servers through the game's Servers list (ServerListRemotes) and
 			-- let the teleport restart the farm on a fresh server.
 			if autoHopDeadBoss then
-				if Timers.hopInProgress then
-					if Timers.hopRequestedAt and (os.clock() - Timers.hopRequestedAt) > 10 then
-						Timers.hopInProgress = false
-						Timers.nextBossHopAt = os.clock() + 15
-					else
-						hum:MoveTo(myHrp.Position)
-						task.wait(0.4)
-						continue
-					end
+				if Timers.pollHopInProgress(hum, myHrp) then
+					task.wait(0.25)
+					continue
 				end
 				local deadBoss = selectedDeadBossName(myZone)
-				if deadBoss and hopToAnotherServer(deadBoss) then
+				if deadBoss then
+					if not Timers.arrivalLogged then
+						setActionStatus("Current Action: " .. deadBoss .. " dead - resolving server info...")
+						Timers.hopHoldMove(hum, myHrp)
+						task.wait(0.15)
+						continue
+					end
 					bindTargetHp(nil)
 					pcall(TargetLock.Clear)
-					hum:MoveTo(myHrp.Position)
-					resetTravelState()
-					task.wait(0.5)
+					local nowClock = os.clock()
+					if nowClock < (Timers.nextBossHopAt or 0) then
+						local remain = math.max(1, math.ceil((Timers.nextBossHopAt or 0) - nowClock))
+						if Timers.hopRetreatPos and nowClock < (Timers.hopRetreatUntil or 0) then
+							setActionStatus(string.format("Current Action: %s dead - breaking combat before hop...", deadBoss))
+						else
+							local extra = Timers.hopRejectMsg and (" (" .. tostring(Timers.hopRejectMsg) .. ")") or ""
+							setActionStatus(string.format("Current Action: %s dead - hop retry in %ds%s", deadBoss, remain, extra))
+						end
+						Timers.hopHoldMove(hum, myHrp)
+						task.wait(0.25)
+						continue
+					end
+					if hopToAnotherServer(deadBoss) then
+						bindTargetHp(nil)
+						pcall(TargetLock.Clear)
+						Timers.hopHoldMove(hum, myHrp)
+						resetTravelState()
+						task.wait(0.3)
+					else
+						Timers.hopHoldMove(hum, myHrp)
+						task.wait(0.25)
+					end
 					continue
 				end
 			end
@@ -8481,17 +9098,14 @@ end))
 
 -- Auto Run Script on reconnect/teleport:
 -- Uses executor queue_on_teleport (when available) with a tiny bootstrap that re-runs this
--- script from disk after the teleport. A flag file in the workspace persists the ON/OFF choice
--- (config alone is not read until the script runs again), so toggling OFF truly stops it.
--- (flag/script names inlined in applyAutoRunQueue below to save registers)
+-- script from disk after the teleport. ON/OFF is read from FKER/fker_runegard_cfg.json
+-- (autoRunEnabled), so no extra flag file is written.
 
 local function applyAutoRunQueue()
 	if unloaded then
 		return
 	end
-	if type(writefile) == "function" then
-		pcall(writefile, "fker_runegard_autorun.txt", autoRunEnabled and "1" or "0")
-	end
+	FKER.ensure()
 	if not autoRunEnabled then
 		return
 	end
@@ -8523,12 +9137,19 @@ local function applyAutoRunQueue()
 		end
 	end)
 	local bootstrap = string.format([[
-local flag = "0"
-if type(isfile) == "function" and type(readfile) == "function" then
-	local okF, exists = pcall(isfile, %q)
-	if okF and exists then
-		local okR, data = pcall(readfile, %q)
-		if okR and type(data) == "string" then flag = data end
+if type(setthreadidentity) == "function" then
+	pcall(setthreadidentity, 8)
+end
+local flag = "1"
+if type(readfile) == "function" then
+	local okR, raw = pcall(readfile, "FKER/fker_runegard_cfg.json")
+	if okR and type(raw) == "string" and raw ~= "" then
+		local okD, cfg = pcall(function()
+			return game:GetService("HttpService"):JSONDecode(raw)
+		end)
+		if okD and type(cfg) == "table" and cfg.autoRunEnabled == false then
+			flag = "0"
+		end
 	end
 end
 if flag == "1" then
@@ -8536,8 +9157,9 @@ if flag == "1" then
 		if type(loadfile) == "function" then
 			local okL, fn = pcall(loadfile, p)
 			if okL and type(fn) == "function" then
-				local okC = pcall(fn)
+				local okC, errC = pcall(fn)
 				if okC then return true end
+				print("[FKER AUTORUN] loadfile run error:", errC)
 			end
 		end
 		if type(readfile) == "function" and type(loadstring) == "function" then
@@ -8545,18 +9167,27 @@ if flag == "1" then
 			if okR and type(data) == "string" then
 				local fn = loadstring(data)
 				if fn then
-					local okC = pcall(fn)
+					local okC, errC = pcall(fn)
 					if okC then return true end
+					print("[FKER AUTORUN] loadstring run error:", errC)
+				else
+					print("[FKER AUTORUN] compile failed for", p)
 				end
+			else
+				print("[FKER AUTORUN] readfile failed for", p, data)
 			end
 		end
 		return false
 	end
-	if not tryLoad(%q) then
-		tryLoad("RUNEGARD FKER.luau")
+	local loaded = tryLoad(%q)
+	if not loaded then
+		loaded = tryLoad("RUNEGARD FKER.luau")
 	end
+	print("[FKER AUTORUN] teleport bootstrap result:", loaded)
+else
+	print("[FKER AUTORUN] flag is off; not loading")
 end
-]], "fker_runegard_autorun.txt", "fker_runegard_autorun.txt", "fker_runegard.luau")
+]], "fker_runegard.luau")
 	pcall(queue_on_teleport, bootstrap)
 end
 
@@ -8643,32 +9274,32 @@ task.spawn(function()
 	end
 end)
 
-do
+pcall(function()
 	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
 	local dg = pg and pg:FindFirstChild("DefeatGui")
 	local dp = dg and dg:FindFirstChild("DefeatPanel")
 	if dp and dp:IsA("GuiObject") then
 		track(dp:GetPropertyChangedSignal("Visible"):Connect(tryRespawnToTown))
 	end
-end
+end)
 
 -- Security Check watcher: detect the anti-bot dialog, pause, and resume after you solve it.
 -- Detection only - never reads/types/submits the code.
-local function watchSecurityGui(guiObj: Instance?)
-	if not (guiObj and guiObj:IsA("GuiObject")) then
-		return
-	end
-	for _, c in ipairs(securityWatchConns) do
-		if c.Connected then
-			c:Disconnect()
+pcall(function()
+	local function watchSecurityGui(guiObj: Instance?)
+		if not (guiObj and guiObj:IsA("GuiObject")) then
+			return
 		end
+		for _, c in ipairs(securityWatchConns) do
+			if c.Connected then
+				c:Disconnect()
+			end
+		end
+		table.clear(securityWatchConns)
+		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Visible"):Connect(updateSecurityCheckState))
+		table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("AbsolutePosition"):Connect(updateSecurityCheckState))
 	end
-	table.clear(securityWatchConns)
-	table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("Visible"):Connect(updateSecurityCheckState))
-	table.insert(securityWatchConns, guiObj:GetPropertyChangedSignal("AbsolutePosition"):Connect(updateSecurityCheckState))
-end
 
-do
 	local function hookSecurityWatch()
 		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
 		if not pg then
@@ -8692,7 +9323,7 @@ do
 			updateSecurityCheckState()
 		end
 	end)
-end
+end)
 
 -- Initialize
 seedKnownEnemies()
@@ -8719,4 +9350,82 @@ end
 if Timers.autoLoadConfig and Timers.PF and Timers.PF.exists and Timers.PF.exists(Timers.profileSelected) then
 	Timers.PF.apply(Timers.profileSelected, Timers.profiles[Timers.profileSelected])
 end
+if Timers.hopResume then
+	Timers.hopResume = false
+	Timers.hopResumePending = false
+	saveConfig(true)
+end
+
+Timers.loadHopLog()
+Timers.refreshHopLogUI()
+
+-- Record arrival on every server (including after auto-hop) with selected boss status.
+Timers.arrivalLogged = false
+task.spawn(function()
+	if type(setthreadidentity) == "function" then
+		pcall(setthreadidentity, 8)
+	end
+	local waited = 0
+	while (not ReplicatedStorage:FindFirstChild("BossTimers") or not Timers.selectedBossTimersReady()) and waited < 4 and not unloaded do
+		task.wait(0.15)
+		waited += 0.15
+	end
+	if unloaded then
+		return
+	end
+	pcall(function()
+		Timers.resolveCurrentServerName()
+	end)
+	if unloaded then
+		return
+	end
+	Timers.addHopRecord(string.format("ARRIVED %s | %s", Timers.serverLabel(game.JobId, Timers.hopServerName), Timers.selectedBossesSummary()))
+	Timers.arrivalLogged = true
+end)
+
+-- Fast dead-boss watcher: hops within ~0.25s of the selected boss dying, even
+-- while the farm loop is pathing or waiting, and retries quickly on failure.
+task.spawn(function()
+	if type(setthreadidentity) == "function" then
+		pcall(setthreadidentity, 8)
+	end
+	while not unloaded do
+		task.wait(0.25)
+		if autoFarm and autoHopDeadBoss and not securityCheckActive then
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local hrp = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+			if hum and hrp and hum.Health > 0 then
+				if not Timers.pollHopInProgress(hum, hrp) then
+					local zoneNow = tostring(LocalPlayer:GetAttribute("Zone") or "Town")
+					local deadBoss = selectedDeadBossName(zoneNow)
+					if deadBoss then
+						bindTargetHp(nil)
+						pcall(TargetLock.Clear)
+						if not Timers.arrivalLogged then
+							setActionStatus("Current Action: " .. deadBoss .. " dead - resolving server info...")
+							Timers.hopHoldMove(hum, hrp)
+						else
+							local nowClock = os.clock()
+							if nowClock < (Timers.nextBossHopAt or 0) then
+								local remain = math.max(1, math.ceil((Timers.nextBossHopAt or 0) - nowClock))
+								if Timers.hopRetreatPos and nowClock < (Timers.hopRetreatUntil or 0) then
+									setActionStatus(string.format("Current Action: %s dead - breaking combat before hop...", deadBoss))
+								else
+									local extra = Timers.hopRejectMsg and (" (" .. tostring(Timers.hopRejectMsg) .. ")") or ""
+									setActionStatus(string.format("Current Action: %s dead - hop retry in %ds%s", deadBoss, remain, extra))
+								end
+								Timers.hopHoldMove(hum, hrp)
+							elseif hopToAnotherServer(deadBoss) then
+								Timers.hopHoldMove(hum, hrp)
+							else
+								Timers.hopHoldMove(hum, hrp)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+end)
 end
